@@ -19,7 +19,7 @@ type Reuse struct {
 }
 
 func OpenReuse(filename string) (r *Reuse, err error) {
-	r = &Reuse{}
+	r = &Reuse{filename: filename}
 
 	file, err := os.OpenFile(filename, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {

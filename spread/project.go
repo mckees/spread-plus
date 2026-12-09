@@ -98,6 +98,9 @@ type Backend struct {
 	// Only for Testflinger and Openstack so far.
 	WaitTimeout Timeout `yaml:"wait-timeout"`
 
+	// How long to keep trying to connect over SSH after allocation.
+	ConnectTimeout Timeout `yaml:"connect-timeout"`
+
 	Priority OptionalInt
 	Manual   bool
 }
@@ -427,8 +430,9 @@ type Job struct {
 	Environment *Environment
 	Sample      int
 
-	Priority   int64
-	SkipReason string
+	Priority    int64
+	SkipReason  string
+	AbortReason string
 }
 
 func (job *Job) String() string {

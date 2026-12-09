@@ -7,6 +7,7 @@ import (
 	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -86,6 +87,14 @@ type Runner struct {
 	report   *Report
 
 	suiteWorkers map[[3]string]int
+
+	// discardFailed is set when a server could not be discarded. It then
+	// stays in the reuse file so that "spread -discard" can retry.
+	discardFailed bool
+
+	// systemErrors records why a system stopped taking jobs, so the jobs
+	// it leaves pending are reported with a reason.
+	systemErrors map[*System]string
 }
 
 func Start(project *Project, options *Options) (*Runner, error) {
@@ -104,6 +113,7 @@ func Start(project *Project, options *Options) (*Runner, error) {
 		report:    NewReport(),
 
 		suiteWorkers: make(map[[3]string]int),
+		systemErrors: make(map[*System]string),
 	}
 
 	for bname, backend := range project.Backends {
@@ -283,7 +293,7 @@ func (r *Runner) loop() (err error) {
 			logNames(debugf, "Pending jobs after workers returned", r.pending, taskName)
 			for _, job := range r.pending {
 				if job != nil {
-					r.add(&r.stats.TaskAbort, job)
+					r.abort(job, r.pendingReason(job))
 				}
 			}
 			r.stats.log()
@@ -295,7 +305,11 @@ func (r *Runner) loop() (err error) {
 				r.discardServer(r.servers[0])
 			}
 			if !r.options.Reuse {
-				os.Remove(r.reusePath())
+				if !r.discardFailed {
+					os.Remove(r.reusePath())
+				} else {
+					printf("WARNING: Systems that could not be discarded are kept in %s. Retry with: spread -discard -reuse-pid=%d", r.reusePath(), r.reusePid())
+				}
 			}
 		}
 		if len(r.servers) > 0 {
@@ -798,12 +812,12 @@ outer:
 		r.mu.Unlock()
 
 		if !r.tomb.Alive() {
-			r.add(&stats.TaskAbort, job)
+			r.abort(job, abortStopped)
 			continue
 		}
 
 		if badSuite[job.Suite] {
-			r.add(&stats.TaskAbort, job)
+			r.abort(job, "suite prepare failed")
 			continue
 		}
 		if skippedSuite[job.Suite] != "" {
@@ -817,7 +831,7 @@ outer:
 				printf("WARNING: Was inside missing suite %s on last run, so cannot restore it.", insideSuite)
 			} else if !r.isStopping() && !r.run(client, last, restoring, insideSuite, insideSuite.Restore, insideSuite.Debug, &abend) {
 				r.add(&stats.SuiteRestoreError, last)
-				r.add(&stats.TaskAbort, job)
+				r.abort(job, fmt.Sprintf("restore of suite %s failed", insideSuite))
 				badProject = true
 				continue
 			}
@@ -825,7 +839,7 @@ outer:
 		}
 
 		if !r.tomb.Alive() {
-			r.add(&stats.TaskAbort, job)
+			r.abort(job, abortStopped)
 			continue
 		}
 
@@ -835,7 +849,7 @@ outer:
 			insideProject = true
 			if !r.options.Restore && !r.run(client, job, preparing, r.project, r.project.Prepare, r.project.Debug, &abend) {
 				r.add(&stats.ProjectPrepareError, job)
-				r.add(&stats.TaskAbort, job)
+				r.abort(job, "project prepare failed")
 				badProject = true
 				continue
 			}
@@ -843,7 +857,7 @@ outer:
 			insideBackend = true
 			if !r.options.Restore && !r.run(client, job, preparing, backend, backend.Prepare, backend.Debug, &abend) {
 				r.add(&stats.BackendPrepareError, job)
-				r.add(&stats.TaskAbort, job)
+				r.abort(job, "backend prepare failed")
 				badProject = true
 				continue
 			}
@@ -866,7 +880,7 @@ outer:
 
 			if !r.options.Restore && !r.run(client, job, preparing, job.Suite, job.Suite.Prepare, job.Suite.Debug, &abend) {
 				r.add(&stats.SuitePrepareError, job)
-				r.add(&stats.TaskAbort, job)
+				r.abort(job, "suite prepare failed")
 				badSuite[job.Suite] = true
 				continue
 			}
@@ -893,7 +907,7 @@ outer:
 					repeat = -1
 				} else if !r.options.Restore && !r.run(client, job, preparing, job, job.Prepare(), debug, &abend) {
 					r.add(&stats.TaskPrepareError, job)
-					r.add(&stats.TaskAbort, job)
+					r.abort(job, "task prepare failed")
 					debug = ""
 					repeat = -1
 				} else if !r.options.Restore && r.run(client, job, executing, job, job.Task.Execute, debug, &abend) {
@@ -905,8 +919,7 @@ outer:
 				}
 				if !r.isStopping() && !abend && !r.options.Restore && repeat <= 0 {
 					if err := r.fetchJobArtifacts(client, job); err != nil {
-						printf("Cannot fetch artifacts of %s: %v", job, err)
-						r.tomb.Killf("cannot fetch artifacts of %s: %v", job, err)
+						r.artifactsFailed(job, job.String(), err, &abend)
 					}
 				}
 				if !r.isStopping() && !abend && !r.run(client, job, restoring, job, job.Restore(), debug, &abend) {
@@ -920,8 +933,7 @@ outer:
 
 	if !r.isStopping() && !abend && insideSuite != nil {
 		if err := r.fetchSuiteArtifacts(client, insideSuite, last); err != nil {
-			printf("Cannot copy contents %v", err)
-			r.tomb.Killf("cannot copy contents: %v", err)
+			r.artifactsFailed(last, insideSuite.String(), err, &abend)
 		}
 		if !r.isStopping() && !r.run(client, last, restoring, insideSuite, insideSuite.Restore, insideSuite.Debug, &abend) {
 			r.add(&stats.SuiteRestoreError, last)
@@ -936,8 +948,7 @@ outer:
 	}
 	if !r.isStopping() && !abend && insideProject {
 		if err := r.fetchProjectArtifacts(client); err != nil {
-			printf("Cannot copy contents %v", err)
-			r.tomb.Killf("cannot copy contents: %v", err)
+			r.artifactsFailed(last, "project", err, &abend)
 		}
 		if !r.isStopping() && !r.run(client, last, restoring, r.project, r.project.Restore, r.project.Debug, &abend) {
 			r.add(&stats.ProjectRestoreError, last)
@@ -1124,7 +1135,31 @@ func (r *Runner) fetchArtifacts(client *Client, localDir string, remoteDir strin
 	tarw.Close()
 	terr := cmd.Wait()
 
-	return firstErr(err, terr)
+	if err != nil {
+		return &remoteArtifactsError{err}
+	}
+	return terr
+}
+
+// remoteArtifactsError is a failure to read artifacts from the server,
+// typically because the connection to it was lost.
+type remoteArtifactsError struct{ error }
+
+func (e *remoteArtifactsError) Unwrap() error { return e.error }
+
+// artifactsFailed handles a failed artifact fetch. A failure on the server
+// side only stops this worker, so other systems keep running; a local
+// failure stops the run.
+func (r *Runner) artifactsFailed(job *Job, what string, err error, abend *bool) {
+	printf("Cannot fetch artifacts of %s: %v", what, err)
+	r.add(&r.stats.ArtifactsError, job)
+	var rerr *remoteArtifactsError
+	if errors.As(err, &rerr) {
+		*abend = true
+		r.systemFailed(job.System, fmt.Sprintf("cannot fetch artifacts from %s: %v", job.System, err))
+		return
+	}
+	r.tomb.Killf("cannot fetch artifacts of %s: %v", what, err)
 }
 
 func (r *Runner) fetchSuiteArtifacts(client *Client, suite *Suite, lastJob *Job) error {
@@ -1146,11 +1181,15 @@ func (r *Runner) fetchJobArtifacts(client *Client, job *Job) error {
 	return r.fetchArtifacts(client, localDir, remoteDir, job.Task.Artifacts)
 }
 
+// discardServer discards server. If that fails, it stays in the reuse file
+// so that "spread -discard" can retry; anything else would leak it.
 func (r *Runner) discardServer(server Server) {
 	if err := server.Discard(context.Background()); err != nil {
 		printf("Error discarding %s: %v", server, err)
-	}
-	if err := r.reuse.Remove(server); err != nil {
+		r.mu.Lock()
+		r.discardFailed = true
+		r.mu.Unlock()
+	} else if err := r.reuse.Remove(server); err != nil {
 		printf("Error removing %s from reuse file: %v", server, err)
 	}
 	r.unreserve(server.Address())
@@ -1170,7 +1209,7 @@ func (r *Runner) allocateServer(backend *Backend, system *System) *Client {
 	}
 
 	printf("Allocating %s...", system)
-	var timeout = time.After(5 * time.Minute)
+	var timeout = time.After(allocateWindow)
 	var relog = time.NewTicker(15 * time.Second)
 	defer relog.Stop()
 	var retry = time.NewTicker(5 * time.Second)
@@ -1188,17 +1227,20 @@ Allocate:
 		if lerr == nil || lerr.Error() != err.Error() {
 			printf("Cannot allocate %s: %v", system, err)
 			if _, ok := err.(*FatalError); ok {
+				r.systemFailed(system, fmt.Sprintf("cannot allocate %s: %v", system, err))
 				return nil
 			}
 		}
 
-		// Check the timeout on its own first. Allocate can block far longer
-		// than the 5 minute window (Testflinger waits up to wait-timeout),
-		// after which timeout, retry and relog are all ready and a single
-		// select would pick one at random, re-submitting the job 2 times
-		// out of 3.
+		// Check timeout and shutdown on their own first. Allocate can block
+		// far longer than the 5 minute window (Testflinger waits up to
+		// wait-timeout), after which timeout, retry and relog are all ready
+		// and a single select would pick one at random, re-submitting the
+		// job 2 times out of 3.
 		select {
 		case <-timeout:
+			break Allocate
+		case <-r.tomb.Dying():
 			break Allocate
 		default:
 		}
@@ -1213,6 +1255,7 @@ Allocate:
 		}
 	}
 	if err != nil {
+		r.systemFailed(system, fmt.Sprintf("cannot allocate %s: %v", system, err))
 		return nil
 	}
 
@@ -1225,7 +1268,7 @@ Allocate:
 
 	printf("Connecting to %s...", server)
 
-	timeout = time.After(1 * time.Minute)
+	timeout = time.After(connectTimeout(backend))
 	relog = time.NewTicker(8 * time.Second)
 	defer relog.Stop()
 	retry = time.NewTicker(5 * time.Second)
@@ -1266,6 +1309,7 @@ Dial:
 	}
 	if err != nil {
 		printf("Discarding %s, cannot connect: %v", server, err)
+		r.systemFailed(system, fmt.Sprintf("cannot connect to %s: %v", server, err))
 		r.discardServer(server)
 		return nil
 	}
@@ -1274,6 +1318,66 @@ Dial:
 	printf("Connected to %s at %s.", server, server.Address())
 	r.servers = append(r.servers, server)
 	return client
+}
+
+// allocateWindow is how long allocation is retried. A variable so tests can
+// shorten it.
+var allocateWindow = 5 * time.Minute
+
+// connectTimeout is how long to try connecting to a new server. Devices
+// provisioned by Testflinger (e.g. oem_autoinstall) routinely need several
+// minutes after allocation to finish first boot and start sshd.
+func connectTimeout(backend *Backend) time.Duration {
+	if backend.ConnectTimeout.Duration > 0 {
+		return backend.ConnectTimeout.Duration
+	}
+	if backend.Type == "testflinger" {
+		return 10 * time.Minute
+	}
+	return 1 * time.Minute
+}
+
+const abortStopped = "spread was stopped"
+
+// abort records job as aborted. The first reason given for a job is kept.
+func (r *Runner) abort(job *Job, reason string) {
+	r.mu.Lock()
+	if job.AbortReason == "" {
+		job.AbortReason = reason
+	}
+	r.stats.TaskAbort = append(r.stats.TaskAbort, job)
+	r.mu.Unlock()
+}
+
+// systemFailed records why system stopped taking jobs. The first reason is
+// kept, as later ones tend to be consequences.
+func (r *Runner) systemFailed(system *System, reason string) {
+	r.mu.Lock()
+	if r.systemErrors[system] == "" {
+		r.systemErrors[system] = reason
+	}
+	r.mu.Unlock()
+}
+
+// pendingReason explains why a job was never run.
+func (r *Runner) pendingReason(job *Job) string {
+	r.mu.Lock()
+	reason := r.systemErrors[job.System]
+	r.mu.Unlock()
+	if reason != "" {
+		return reason
+	}
+	if r.isStopping() || !r.tomb.Alive() {
+		return abortStopped
+	}
+	return "no worker could run it"
+}
+
+func (r *Runner) reusePid() int {
+	if r.options.ReusePid != 0 {
+		return r.options.ReusePid
+	}
+	return os.Getpid()
 }
 
 func (r *Runner) unreserve(addr string) {
@@ -1355,12 +1459,13 @@ func (r *Runner) completeReport() error {
 
 		// Add aborted tasks to the report
 		for _, job := range r.stats.TaskAbort {
-			r.report.addAbortedTask(job.Backend.Name, job.System.Name, job.Task.Name, job.Variant)
+			r.report.addAbortedTask(job.Backend.Name, job.System.Name, job.Task.Name, job.Variant, job.AbortReason)
 		}
 
 		// Add results to the report
 		r.report.addTaskResults(len(r.stats.TaskDone), len(r.stats.TaskError), len(r.stats.TaskAbort), len(r.stats.TaskSkip), len(r.stats.TaskPrepareError), len(r.stats.TaskRestoreError))
 		r.report.addSuiteResults(len(r.stats.SuitePrepareError), len(r.stats.SuiteRestoreError), len(r.stats.SuiteSkip))
+		r.report.ExecutionResults.ArtifactsFailed = len(r.stats.ArtifactsError)
 		r.report.addBackendResults(len(r.stats.BackendPrepareError), len(r.stats.BackendRestoreError))
 		r.report.addProjectResults(len(r.stats.ProjectPrepareError), len(r.stats.ProjectRestoreError))
 
@@ -1390,6 +1495,7 @@ type stats struct {
 	BackendRestoreError []*Job
 	ProjectPrepareError []*Job
 	ProjectRestoreError []*Job
+	ArtifactsError      []*Job
 }
 
 func (s *stats) errorCount() int {
@@ -1403,6 +1509,7 @@ func (s *stats) errorCount() int {
 		s.BackendRestoreError,
 		s.ProjectPrepareError,
 		s.ProjectRestoreError,
+		s.ArtifactsError,
 	}
 	count := 0
 	for _, jobs := range errors {
@@ -1413,7 +1520,11 @@ func (s *stats) errorCount() int {
 
 func (s *stats) log() {
 	printf("Successful tasks: %d", len(s.TaskDone))
-	printf("Aborted tasks: %d", len(s.TaskAbort))
+	if len(s.TaskAbort) == 0 {
+		printf("Aborted tasks: 0")
+	} else {
+		logNames(printf, "Aborted tasks", s.TaskAbort, taskAbortReason)
+	}
 
 	logNames(printf, "Skipped tasks", s.TaskSkip, taskSkipReason)
 	logNames(printf, "Failed tasks", s.TaskError, taskName)
@@ -1426,6 +1537,7 @@ func (s *stats) log() {
 	logNames(printf, "Failed backend restore", s.BackendRestoreError, backendName)
 	logNames(printf, "Failed project prepare", s.ProjectPrepareError, projectName)
 	logNames(printf, "Failed project restore", s.ProjectRestoreError, projectName)
+	logNames(printf, "Failed artifact fetch", s.ArtifactsError, taskName)
 }
 
 func projectName(job *Job) string { return "project" }
@@ -1441,6 +1553,13 @@ func taskName(job *Job) string {
 
 func taskSkipReason(job *Job) string {
 	return taskName(job) + " - " + job.SkipReason
+}
+
+func taskAbortReason(job *Job) string {
+	if job.AbortReason == "" {
+		return taskName(job)
+	}
+	return taskName(job) + " - " + job.AbortReason
 }
 
 func suiteSkipReason(job *Job) string {
