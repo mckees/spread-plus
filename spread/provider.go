@@ -36,6 +36,18 @@ type Server interface {
 // FatalError represents an error that cannot be fixed by just retrying.
 type FatalError struct{ error }
 
+// UndiscardedError is returned by Allocate when allocation failed after the
+// backend had created Server, and Server could then not be discarded (e.g. a
+// Testflinger job whose cancellation failed during an outage). The runner
+// keeps Server in the reuse file so that discarding it is retried.
+type UndiscardedError struct {
+	Server Server
+	Err    error
+}
+
+func (e *UndiscardedError) Error() string { return e.Err.Error() }
+func (e *UndiscardedError) Unwrap() error { return e.Err }
+
 var (
 	labelTimeLayout = "15:04Jan2"
 	labelTimeExp    = regexp.MustCompile("[0-9]{1,2}:[0-5][0-9][A-Z][a-z][a-z][0-9]{1,2}")

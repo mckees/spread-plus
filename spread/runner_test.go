@@ -3,8 +3,10 @@ package spread
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -45,6 +47,7 @@ func TestStopCancelsContentPreparation(t *testing.T) {
 type fakeProvider struct {
 	backend  *Backend
 	allocate func() (Server, error)
+	reuse    func(rsystem *ReuseSystem) (Server, error)
 
 	mu    sync.Mutex
 	calls int
@@ -53,7 +56,10 @@ type fakeProvider struct {
 func (p *fakeProvider) Backend() *Backend     { return p.backend }
 func (p *fakeProvider) GarbageCollect() error { return nil }
 func (p *fakeProvider) Reuse(ctx context.Context, rsystem *ReuseSystem, system *System) (Server, error) {
-	return nil, errors.New("not supported")
+	if p.reuse == nil {
+		return nil, errors.New("not supported")
+	}
+	return p.reuse(rsystem)
 }
 func (p *fakeProvider) Allocate(ctx context.Context, system *System) (Server, error) {
 	p.mu.Lock()
@@ -65,13 +71,14 @@ func (p *fakeProvider) Allocate(ctx context.Context, system *System) (Server, er
 type fakeServer struct {
 	system     *System
 	address    string
+	data       interface{}
 	discardErr error
 }
 
 func (s *fakeServer) Provider() Provider                { return nil }
 func (s *fakeServer) Address() string                   { return s.address }
 func (s *fakeServer) Discard(ctx context.Context) error { return s.discardErr }
-func (s *fakeServer) ReuseData() interface{}            { return nil }
+func (s *fakeServer) ReuseData() interface{}            { return s.data }
 func (s *fakeServer) SerialOutput() (string, error)     { return "", nil }
 func (s *fakeServer) System() *System                   { return s.system }
 func (s *fakeServer) Label() string                     { return s.address }
@@ -154,6 +161,67 @@ func TestFailedDiscardStaysInReuseFile(t *testing.T) {
 	}
 	if !r.discardFailed {
 		t.Fatal("discardFailed not set")
+	}
+}
+
+func TestUndiscardedAllocationsAreKeptForDiscard(t *testing.T) {
+	old := allocateWindow
+	allocateWindow = 10 * time.Millisecond
+	defer func() { allocateWindow = old }()
+
+	backend := &Backend{Name: "fake"}
+	system := &System{Name: "dut", Backend: "fake"}
+	// Each allocation times out waiting and then cannot cancel its job,
+	// leaving a job that never got an address.
+	jobs := 0
+	p := &fakeProvider{backend: backend, allocate: func() (Server, error) {
+		jobs++
+		job := &fakeServer{system: system, data: map[string]string{"job_id": fmt.Sprintf("job-%d", jobs)}, discardErr: errors.New("TLS handshake timeout")}
+		return nil, &UndiscardedError{Server: job, Err: errors.New("wait timeout reached")}
+	}}
+	r := newTestRunner(t, p)
+	for range 2 {
+		if client := r.allocateServer(backend, system); client != nil {
+			t.Fatal("allocateServer returned a client")
+		}
+	}
+	if got := len(r.reuse.ReuseSystems(system)); got != 2 {
+		t.Fatalf("reuse file holds %d jobs, want both", got)
+	}
+	if r.reuse.Reusable(system) {
+		t.Fatal("a job without an address is reusable")
+	}
+	// The retry when the run ends fails too: both stay for "spread -discard".
+	r.discardUndiscarded()
+	if got := len(r.reuse.ReuseSystems(system)); got != 2 || !r.discardFailed {
+		t.Fatalf("after failed retry: %d jobs kept, discardFailed = %v; want 2, true", got, r.discardFailed)
+	}
+
+	// "spread -discard" reads the file back and cancels both with one worker.
+	filename := r.reuse.filename
+	r.reuse.Close()
+	reuse, err := OpenReuse(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reuse.Close)
+	var discarded []string
+	p.reuse = func(rsystem *ReuseSystem) (Server, error) {
+		var data map[string]string
+		if err := rsystem.UnmarshalData(&data); err != nil {
+			return nil, err
+		}
+		discarded = append(discarded, data["job_id"])
+		return &fakeServer{system: system, data: data}, nil
+	}
+	d := newTestRunner(t, p)
+	d.reuse, d.options.Discard = reuse, true
+	if client := d.reuseServer(backend, system); client != nil {
+		t.Fatal("reuseServer returned a client in discard mode")
+	}
+	slices.Sort(discarded)
+	if !slices.Equal(discarded, []string{"job-1", "job-2"}) || len(reuse.ReuseSystems(system)) != 0 || d.discardFailed {
+		t.Fatalf("discarded %v, %d left in reuse file, discardFailed = %v", discarded, len(reuse.ReuseSystems(system)), d.discardFailed)
 	}
 }
 

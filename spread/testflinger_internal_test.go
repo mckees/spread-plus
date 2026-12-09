@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -469,6 +471,60 @@ func TestTestFlingerShutdownCancelsJob(t *testing.T) {
 	}
 	if got := f.state(f.order[0]); got != CANCELLED {
 		t.Fatalf("job state = %q, want cancelled", got)
+	}
+}
+
+func TestTestFlingerFailedCancelIsKeptForDiscard(t *testing.T) {
+	fastTestFlingerTimings(t)
+	f := newFakeTestFlinger(t)
+	var down atomic.Bool
+	down.Store(true)
+	f.hook = func(w http.ResponseWriter, r *http.Request, key string, n int) bool {
+		if key == "POST /job/ID/action" && down.Load() {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return true
+		}
+		return false
+	}
+	p := f.provider()
+	system := testFlingerSystem(50 * time.Millisecond)
+	_, err := p.Allocate(context.Background(), system)
+	var undiscarded *UndiscardedError
+	if !errors.As(err, &undiscarded) || !strings.Contains(err.Error(), "after wait-timeout") {
+		t.Fatalf("Allocate error = %v, want the wait timeout with the job left behind", err)
+	}
+
+	// The job goes through the reuse file to a later "spread -discard".
+	filename := filepath.Join(t.TempDir(), "reuse.yaml")
+	reuse, err := OpenReuse(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reuse.Add(undiscarded.Server, ""); err != nil {
+		t.Fatal(err)
+	}
+	reuse.Close()
+	if reuse, err = OpenReuse(filename); err != nil {
+		t.Fatal(err)
+	}
+	defer reuse.Close()
+	rsystems := reuse.ReuseSystems(system)
+	if len(rsystems) != 1 || rsystems[0].Address != "" {
+		t.Fatalf("reuse file holds %+v, want the one job without an address", rsystems)
+	}
+	down.Store(false)
+	server, err := p.Reuse(context.Background(), rsystems[0], system)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Discard(context.Background()); err != nil {
+		t.Fatalf("Discard failed: %v", err)
+	}
+	if got := f.state(f.order[0]); got != CANCELLED {
+		t.Fatalf("job state = %q, want cancelled", got)
+	}
+	if err := reuse.Remove(server); err != nil || len(reuse.ReuseSystems(system)) != 0 {
+		t.Fatalf("Remove = %v, %d left in reuse file", err, len(reuse.ReuseSystems(system)))
 	}
 }
 

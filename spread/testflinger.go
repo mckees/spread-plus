@@ -376,6 +376,7 @@ func (p *TestFlingerProvider) Allocate(ctx context.Context, system *System) (Ser
 		// hold the device. Shutdown must not prevent this, so ctx is not used.
 		if discardErr := s.Discard(context.Background()); discardErr != nil {
 			printf("Cannot cancel TestFlinger job %s for %s: %v", s.d.JobId, s.d.Name, discardErr)
+			return nil, &UndiscardedError{Server: s, Err: err}
 		}
 		return nil, err
 	}
