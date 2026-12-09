@@ -27,6 +27,8 @@ type Item struct {
 	Success  bool   `json:"success,attr"`
 	Aborted  bool   `json:"aborted,attr"`
 	Skipped  bool   `json:"skipped,attr"`
+	// Why an aborted task was not run, e.g. the system could not be allocated.
+	Reason string `json:"reason,omitempty"`
 }
 
 type Results struct {
@@ -43,6 +45,7 @@ type Results struct {
 	BackendRestoreFailed int `json:"backend-restore-failed,attr"`
 	ProjectPrepareFailed int `json:"project-prepare-failed,attr"`
 	ProjectRestoreFailed int `json:"project-restore-failed,attr"`
+	ArtifactsFailed      int `json:"artifacts-failed,attr"`
 }
 
 func NewReport() *Report {
@@ -120,7 +123,7 @@ func (r *Report) addSkippedSuite(backend string, system string, suite string) *I
 	return item
 }
 
-func (r *Report) addAbortedTask(backend string, system string, task string, variant string) *Item {
+func (r *Report) addAbortedTask(backend string, system string, task string, variant string, reason string) *Item {
 	item := &Item{
 		Start:    "",
 		End:      "",
@@ -134,6 +137,7 @@ func (r *Report) addAbortedTask(backend string, system string, task string, vari
 		Success:  false,
 		Aborted:  true,
 		Skipped:  false,
+		Reason:   reason,
 	}
 	r.ExecutionItems = append(r.ExecutionItems, item)
 	return item
