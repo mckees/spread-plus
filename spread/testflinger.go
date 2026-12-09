@@ -2,10 +2,11 @@ package spread
 
 import (
 	"bytes"
+	crand "crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io/ioutil"
-	"math/rand"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,8 +18,6 @@ import (
 
 	"github.com/joho/godotenv"
 	"golang.org/x/net/context"
-
-	"github.com/niemeyer/pretty"
 )
 
 func TestFlinger(p *Project, b *Backend, o *Options) Provider {
@@ -26,11 +25,14 @@ func TestFlinger(p *Project, b *Backend, o *Options) Provider {
 		project: p,
 		backend: b,
 		options: o,
-		client:  &http.Client{},
+		client:  &http.Client{Timeout: testFlingerRequestTimeout},
 	}
 	// Initialize credentials once so requests only use cached values.
 	if err := tp.checkAuth(); err != nil {
 		tp.authErr = err
+	}
+	if b.HaltTimeout.Duration == 0 {
+		printf("WARNING: %s has no halt-timeout; Testflinger will end reservations after its own default, possibly while tasks still run.", b)
 	}
 	return tp
 }
@@ -47,11 +49,21 @@ type TestFlingerProvider struct {
 	authErr     error
 	clientID    string
 	secretKey   string
+
+	// tokenMu serializes token requests, so concurrent workers share one.
+	tokenMu     sync.Mutex
+	token       string
+	tokenExpiry time.Time
+
+	// noStatusEndpoint is set once the server is found not to provide
+	// /result/<job_id>/status, so polling falls back to /result/<job_id>.
+	noStatusEndpoint bool
 }
 
 type testFlingerTokenResponse struct {
 	AccessToken string `json:"access_token"`
 	TokenType   string `json:"token_type"`
+	ExpiresIn   int    `json:"expires_in"`
 }
 
 type TestFlingerJob struct {
@@ -71,6 +83,32 @@ type TestFlingerJobData struct {
 
 type CreatedAt struct {
 	Date time.Time `json:"$date"`
+}
+
+// UnmarshalJSON accepts both the extended JSON form {"$date": ...} of older
+// servers and the plain timestamp current servers return from job searches.
+func (c *CreatedAt) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '{' {
+		var v struct {
+			Date time.Time `json:"$date"`
+		}
+		if err := json.Unmarshal(data, &v); err != nil {
+			return err
+		}
+		c.Date = v.Date
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			c.Date = t.UTC()
+			return nil
+		}
+	}
+	return fmt.Errorf("cannot parse TestFlinger timestamp %q", s)
 }
 
 type TestFlingerRequestData struct {
@@ -106,6 +144,37 @@ type TestFlingerResultResponse struct {
 	AllocateOutput  string                `json:"allocate_output"`
 	SetupOutput     string                `json:"setup_output"`
 	ProvisionOutput string                `json:"provision_output"`
+
+	// Phase exit codes, present once a phase has run.
+	SetupStatus          *int `json:"setup_status"`
+	ProvisionStatus      *int `json:"provision_status"`
+	FirmwareUpdateStatus *int `json:"firmware_update_status"`
+	TestStatus           *int `json:"test_status"`
+	AllocateStatus       *int `json:"allocate_status"`
+	ReserveStatus        *int `json:"reserve_status"`
+	CleanupStatus        *int `json:"cleanup_status"`
+}
+
+// failedPhase names the first phase that exited with a non-zero status.
+func (r *TestFlingerResultResponse) failedPhase() string {
+	phases := []struct {
+		name   string
+		status *int
+	}{
+		{"setup", r.SetupStatus},
+		{"provision", r.ProvisionStatus},
+		{"firmware_update", r.FirmwareUpdateStatus},
+		{"test", r.TestStatus},
+		{"allocate", r.AllocateStatus},
+		{"reserve", r.ReserveStatus},
+		{"cleanup", r.CleanupStatus},
+	}
+	for _, phase := range phases {
+		if phase.status != nil && *phase.status != 0 {
+			return fmt.Sprintf("%s phase exited with status %d", phase.name, *phase.status)
+		}
+	}
+	return ""
 }
 
 type TestFlingerActionData struct {
@@ -120,12 +189,25 @@ const (
 	RESERVE   = "reserve"
 )
 
-func (s *TestFlingerJob) String() string {
-	return fmt.Sprintf("%s (%s)", s.system, s.d.Name)
+func testFlingerJobEnded(state string) bool {
+	return state == CANCELLED || state == COMPLETE || state == COMPLETED
 }
 
+// String identifies the job, e.g. "testflinger:my-system (<job_id>)".
+func (s *TestFlingerJob) String() string {
+	if s.system == nil {
+		return s.Label()
+	}
+	return fmt.Sprintf("%s (%s)", s.system, s.Label())
+}
+
+// Label is the Testflinger job ID, which is what identifies one allocation of
+// a system, as an instance name does for cloud backends.
 func (s *TestFlingerJob) Label() string {
-	return s.d.Name
+	if s.d.JobId == "" {
+		return s.d.Name
+	}
+	return s.d.JobId
 }
 
 func (s *TestFlingerJob) Provider() Provider {
@@ -148,13 +230,21 @@ func (s *TestFlingerJob) SerialOutput() (string, error) {
 	return "", nil
 }
 
+// Discard cancels the job. A job that already ended needs no cancelling.
+// Transient failures are retried for testFlingerCancelBudget, since a job
+// left running keeps its device reserved until halt-timeout.
 func (s *TestFlingerJob) Discard(ctx context.Context) error {
 	data := &TestFlingerActionData{
 		Action: "cancel",
 	}
-	err := s.p.do("POST", "/job/"+s.d.JobId+"/action", data, nil)
+	_, err := s.p.do(ctx, testFlingerCancelBudget, "POST", "/job/"+s.d.JobId+"/action", data, nil)
+	var serr *testFlingerStatusError
+	if errors.As(err, &serr) && serr.Status == http.StatusBadRequest && strings.Contains(serr.Body, "already completed or cancelled") {
+		debugf("TestFlinger job %s had already ended.", s.d.JobId)
+		return nil
+	}
 	if err != nil {
-		return fmt.Errorf("error discarding job: %v: ", err)
+		return fmt.Errorf("cannot cancel TestFlinger job %s: %v", s.d.JobId, err)
 	}
 	return nil
 }
@@ -183,12 +273,12 @@ func (p *TestFlingerProvider) GarbageCollect() error {
 		printf("Checking %s...", s.d.JobId)
 
 		jobTimeout := haltTimeout
-		if s.d.JobState == CANCELLED || s.d.JobState == COMPLETE || s.d.JobState == COMPLETED {
+		if testFlingerJobEnded(s.d.JobState) {
 			continue
 		}
 
 		var result TestFlingerJobInfoResponse
-		err := p.do("GET", "/job/"+s.d.JobId, nil, &result)
+		_, err := p.do(context.Background(), testFlingerRetryBudget, "GET", "/job/"+s.d.JobId, nil, &result)
 		if err != nil {
 			return fmt.Errorf("cannot get instance info: %v", err)
 		}
@@ -224,8 +314,7 @@ func (p *TestFlingerProvider) GarbageCollect() error {
 func (p *TestFlingerProvider) list() ([]*TestFlingerJob, error) {
 	debug("Listing available TestFlinger jobs...")
 
-	var result []TestFlingerJobData
-	err := p.do("GET", "/job/search?tags=spread&state=active", nil, &result)
+	result, err := p.searchJobs(context.Background(), testFlingerRetryBudget, url.Values{"tags": {"spread"}, "state": {"active"}})
 	if err != nil {
 		return nil, fmt.Errorf("cannot get instances list: %v", err)
 	}
@@ -236,6 +325,18 @@ func (p *TestFlingerProvider) list() ([]*TestFlingerJob, error) {
 	}
 
 	return jobs, nil
+}
+
+func (p *TestFlingerProvider) searchJobs(ctx context.Context, budget time.Duration, query url.Values) ([]TestFlingerJobData, error) {
+	var result []TestFlingerJobData
+	status, err := p.do(ctx, budget, "GET", "/job/search?"+query.Encode(), nil, &result)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNoContent {
+		return nil, nil
+	}
+	return result, nil
 }
 
 func (p *TestFlingerProvider) Reuse(ctx context.Context, rsystem *ReuseSystem, system *System) (Server, error) {
@@ -251,36 +352,57 @@ func (p *TestFlingerProvider) Reuse(ctx context.Context, rsystem *ReuseSystem, s
 	return s, nil
 }
 
+// Allocate submits a job and waits up to the system's wait-timeout for its
+// device. A job that does not provide a device is always cancelled.
 func (p *TestFlingerProvider) Allocate(ctx context.Context, system *System) (Server, error) {
-	s, err := p.requestDevice(ctx, system)
+	waitTimeout := system.WaitTimeout.Duration
+	if waitTimeout == 0 {
+		waitTimeout = testFlingerDefaultWaitTimeout
+	}
+	deadline := time.Now().Add(waitTimeout)
+
+	s, err := p.requestDevice(ctx, system, deadline)
 	if err != nil {
 		return nil, err
 	}
-	err = p.waitDeviceBoot(ctx, s)
+	err = p.waitDeviceBoot(ctx, s, deadline, waitTimeout)
 	if err != nil {
 		if p.options.Logs != "" {
-			saveErr := p.saveJobResultsOutput(s)
-			if saveErr != nil {
-				return nil, fmt.Errorf("error saving job result output: %v", err)
+			if saveErr := p.saveJobResultsOutput(s); saveErr != nil {
+				printf("Cannot save output of %s: %v", s, saveErr)
 			}
 		}
-		s.Discard(ctx)
+		// The job may still be queued or running; cancel it so it does not
+		// hold the device. Shutdown must not prevent this, so ctx is not used.
+		if discardErr := s.Discard(context.Background()); discardErr != nil {
+			printf("Cannot cancel TestFlinger job %s for %s: %v", s.d.JobId, s.d.Name, discardErr)
+		}
 		return nil, err
 	}
 	return s, nil
 }
 
-func (p *TestFlingerProvider) requestDevice(ctx context.Context, system *System) (*TestFlingerJob, error) {
+// requestDevice submits the job. Every submission carries a unique
+// spread-request tag; when the outcome of a submission is unknown (the
+// request may have reached the server but the response was lost), the tag is
+// looked up before submitting again, so a lost response never leaves a second
+// job behind holding a device.
+func (p *TestFlingerProvider) requestDevice(ctx context.Context, system *System, deadline time.Time) (*TestFlingerJob, error) {
 
 	queue := TestFlingerQueue(system)
 
+	requestTag, err := newTestFlingerRequestTag()
+	if err != nil {
+		return nil, err
+	}
 	data := &TestFlingerRequestData{
 		Queue:         queue,
 		GlobalTimeout: int(p.backend.HaltTimeout.Duration.Seconds()),
 		// Tags used are:
 		// 1. spread which is used to find the spread active jobs
 		// 2. halt-timeout=DURATION which is used to determine when a running job has to be cancelled
-		Tags: []string{"spread", "halt-timeout=" + p.backend.HaltTimeout.Duration.String()},
+		// 3. spread-request=ID which identifies this submission if its response is lost
+		Tags: []string{"spread", "halt-timeout=" + p.backend.HaltTimeout.Duration.String(), requestTag},
 	}
 
 	pdata, err := buildProvisionData(system)
@@ -299,149 +421,221 @@ func (p *TestFlingerProvider) requestDevice(ctx context.Context, system *System)
 		data.ReserveData = rData
 	}
 
-	var jobRes TestFlingerJobResponse
-	err = p.do("POST", "/job", data, &jobRes)
-
-	// First step is to get the job_id running the submit command
-	jobId := ""
-	if err != nil {
-		return nil, fmt.Errorf("error creating job: %v: ", err)
-	}
-	if p.validJobId(jobRes.JobId) {
-		jobId = jobRes.JobId
-		printf("TestFlinger job %s created for system %s", jobId, system.Name)
-	} else {
-		return nil, fmt.Errorf("failed to retrieve job id: %s", jobRes.JobId)
-	}
-
-	s := &TestFlingerJob{
-		p: p,
-		d: TestFlingerJobData{
-			Name:  system.Name,
-			JobId: jobId,
-		},
-		system: system,
-	}
-	return s, nil
-}
-
-func (p *TestFlingerProvider) getJobResult(jobID string, result *TestFlingerResultResponse) error {
-	const maxAttempts = 3
-
-	var err error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		err = p.do("GET", "/result/"+jobID, nil, result)
-		if err == nil {
-			return nil
-		}
-		if attempt < maxAttempts-1 {
-			time.Sleep(time.Duration(attempt+1) * time.Second)
-		}
-	}
-
-	return fmt.Errorf("cannot get job result after %d attempts: %v", maxAttempts, err)
-}
-
-func (p *TestFlingerProvider) waitDeviceBoot(ctx context.Context, s *TestFlingerJob) error {
-	printf("Waiting for TestFlinger %s to have an address...", s.d.Name)
-	wait_timeout := s.system.WaitTimeout.Duration
-	timeout := time.After(15 * time.Minute)
-	if wait_timeout != 0 {
-		timeout = time.After(wait_timeout)
-	}
-	warn := time.NewTicker(3 * time.Minute)
-	retry := time.NewTicker(15 * time.Second)
-	defer retry.Stop()
-	defer warn.Stop()
-
+	retry := newTestFlingerRetry(fmt.Sprintf("submit TestFlinger job for %s", system.Name))
+	submit := true
 	for {
-		var resRes TestFlingerResultResponse
-		err := p.getJobResult(s.d.JobId, &resRes)
-
-		if err != nil {
-			return fmt.Errorf("error requesting job status: %v", err)
-		}
-		state := ""
-		if resRes.JobState != "" {
-			state = resRes.JobState
+		jobId := ""
+		if submit {
+			var jobRes TestFlingerJobResponse
+			_, err = p.do(ctx, 0, "POST", "/job", data, &jobRes)
+			if err == nil && !p.validJobId(jobRes.JobId) {
+				return nil, fmt.Errorf("TestFlinger returned an invalid job ID: %q", jobRes.JobId)
+			}
+			jobId = jobRes.JobId
+			if err != nil && isTestFlingerTransient(err) {
+				// The job may have been created anyway: find out before submitting again.
+				submit = false
+			}
 		} else {
-			return fmt.Errorf("failed to retrieve job state")
-		}
-
-		// allocated stated means the ip for the device available
-		if state == ALLOCATED || state == RESERVE {
-			if resRes.DeviceInfo.DeviceIP != "" {
-				s.address = resRes.DeviceInfo.DeviceIP
-				if net.ParseIP(s.address) == nil {
-					return fmt.Errorf("wrong ip format %s: ", s.address)
-				}
-				printf("Allocated device with ip %s", s.address)
-				return nil
+			var found []TestFlingerJobData
+			found, err = p.searchJobs(ctx, 0, url.Values{"tags": {"spread", requestTag}, "match": {"all"}})
+			var serr *testFlingerStatusError
+			switch {
+			case err == nil && len(found) > 0 && p.validJobId(found[0].JobId):
+				jobId = found[0].JobId
+				printf("TestFlinger job %s was created for system %s by a request whose response was lost.", jobId, system.Name)
+			case err == nil:
+				submit = true
+			case errors.As(err, &serr) && !isTestFlingerTransient(err):
+				// Searching is not permitted or not supported; resubmit as before.
+				printf("Cannot look up TestFlinger job tagged %s, submitting again: %v", requestTag, err)
+				submit, err = true, nil
 			}
 		}
-
-		if state == RESERVE {
-			ip, err := p.getIpForReservedDevice(s)
-			if err != nil {
-				return fmt.Errorf("failed to get Ip: %v: ", err)
-			}
-			s.address = ip
-			if net.ParseIP(s.address) == nil {
-				return fmt.Errorf("wrong ip format %s: ", s.address)
-			}
-			printf("Reserved device with ip %s", s.address)
-			return nil
+		if jobId != "" {
+			printf("TestFlinger job %s created for system %s", jobId, system.Name)
+			return &TestFlingerJob{
+				p: p,
+				d: TestFlingerJobData{
+					Name:  system.Name,
+					JobId: jobId,
+				},
+				system: system,
+			}, nil
 		}
-
-		// The job_id is not active anymore
-		if state == CANCELLED || state == COMPLETE || state == COMPLETED {
-			return fmt.Errorf("job state is either cancelled or completed")
+		if err != nil && !isTestFlingerTransient(err) {
+			return nil, testFlingerSubmitError(err)
 		}
-
-		select {
-		case <-retry.C:
-		case <-warn.C:
-			printf("Job %s for device % s is in state %s", s.d.JobId, s.d.Name, state)
-		case <-timeout:
-			return fmt.Errorf("wait timeout reached, job discarded")
+		if err == nil {
+			continue
+		}
+		if werr := retry.wait(ctx, deadline, err); werr != nil {
+			if !submit {
+				printf("WARNING: A TestFlinger job tagged %s may have been created for %s; cancel it if it is still active.", requestTag, system.Name)
+			}
+			return nil, werr
 		}
 	}
 }
 
-func (p *TestFlingerProvider) getIpForReservedDevice(s *TestFlingerJob) (string, error) {
-	timeout := time.After(3 * time.Minute)
-	retry := time.NewTicker(10 * time.Second)
-	defer retry.Stop()
+// testFlingerSubmitError reports a job submission the server refused. Bad
+// credentials or a queue the client may not use cannot be fixed by
+// resubmitting, so they are fatal and the runner stops allocating.
+func testFlingerSubmitError(err error) error {
+	if _, ok := err.(*FatalError); ok {
+		return err
+	}
+	err = fmt.Errorf("cannot create TestFlinger job: %w", err)
+	var serr *testFlingerStatusError
+	if errors.As(err, &serr) && (serr.Status == http.StatusUnauthorized || serr.Status == http.StatusForbidden) {
+		return &FatalError{err}
+	}
+	return err
+}
 
-	for {
-		var result TestFlingerResultResponse
-		err := p.getJobResult(s.d.JobId, &result)
+func newTestFlingerRequestTag() (string, error) {
+	var b [16]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("cannot generate TestFlinger request ID: %v", err)
+	}
+	return fmt.Sprintf("spread-request=%x", b), nil
+}
+
+// jobStatus returns the job state and phase exit codes. It uses the
+// lightweight /result/<job_id>/status endpoint when the server has it.
+func (p *TestFlingerProvider) jobStatus(ctx context.Context, jobId string) (*TestFlingerResultResponse, error) {
+	var result TestFlingerResultResponse
+	p.mu.Lock()
+	full := p.noStatusEndpoint
+	p.mu.Unlock()
+	if !full {
+		status, err := p.do(ctx, 0, "GET", "/result/"+jobId+"/status", nil, &result)
+		var serr *testFlingerStatusError
+		if errors.As(err, &serr) && (serr.Status == http.StatusNotFound || serr.Status == http.StatusMethodNotAllowed) {
+			p.mu.Lock()
+			p.noStatusEndpoint = true
+			p.mu.Unlock()
+			return p.jobStatus(ctx, jobId)
+		}
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		if result.DeviceInfo.DeviceIP != "" {
-			return result.DeviceInfo.DeviceIP, nil
+		if status == http.StatusNoContent {
+			return nil, errTestFlingerNoResult
+		}
+		return &result, nil
+	}
+	status, err := p.do(ctx, 0, "GET", "/result/"+jobId, nil, &result)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNoContent {
+		return nil, errTestFlingerNoResult
+	}
+	return &result, nil
+}
+
+// waitDeviceBoot polls the job until its device has an address. Only the
+// deadline, shutdown, a job that ended or a non-transient API error end the
+// wait: a Testflinger outage shorter than the remaining wait-timeout does not.
+func (p *TestFlingerProvider) waitDeviceBoot(ctx context.Context, s *TestFlingerJob, deadline time.Time, waitTimeout time.Duration) error {
+	printf("Waiting for TestFlinger job %s for %s to have an address...", s.d.JobId, s.d.Name)
+
+	retry := newTestFlingerRetry(fmt.Sprintf("get the state of TestFlinger job %s for %s", s.d.JobId, s.d.Name))
+	lastWarn := time.Now()
+	state := "unknown"
+	for {
+		result, err := p.jobStatus(ctx, s.d.JobId)
+		if err == errTestFlingerNoResult {
+			// No result recorded yet; keep waiting.
+			err = nil
+			result = &TestFlingerResultResponse{JobState: state}
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("stopped waiting for TestFlinger job %s: %v", s.d.JobId, ctx.Err())
+		}
+		if err != nil && !isTestFlingerTransient(err) {
+			return fmt.Errorf("cannot get the state of TestFlinger job %s: %v", s.d.JobId, err)
+		}
+		if err == nil {
+			if result.JobState != "" {
+				state = result.JobState
+			}
+			if state == ALLOCATED || state == RESERVE {
+				ip, ipErr := p.deviceIP(ctx, s.d.JobId, result)
+				if ipErr != nil && !isTestFlingerTransient(ipErr) {
+					return fmt.Errorf("cannot get the device address of TestFlinger job %s: %v", s.d.JobId, ipErr)
+				}
+				err = ipErr
+				if ip != "" {
+					if net.ParseIP(ip) == nil {
+						return fmt.Errorf("TestFlinger job %s reported an invalid device address %q", s.d.JobId, ip)
+					}
+					s.address = ip
+					printf("Reserved %s at %s", s, s.address)
+					return nil
+				}
+			}
+			if testFlingerJobEnded(state) {
+				msg := fmt.Sprintf("TestFlinger job %s ended in state %q before its device could be used", s.d.JobId, state)
+				if phase := result.failedPhase(); phase != "" {
+					msg += ": " + phase
+				}
+				return errors.New(msg)
+			}
+		}
+		if err != nil {
+			retry.failed(err)
+		} else {
+			retry.ok()
 		}
 
-		select {
-		case <-retry.C:
-		case <-timeout:
-			return "", fmt.Errorf("timeout reached waiting to get the ip")
+		now := time.Now()
+		if !now.Before(deadline) {
+			msg := fmt.Sprintf("TestFlinger job %s was still in state %q after wait-timeout of %s", s.d.JobId, state, waitTimeout)
+			if err != nil {
+				msg += fmt.Sprintf(" (last error: %v)", err)
+			}
+			return errors.New(msg)
+		}
+		if now.Sub(lastWarn) >= testFlingerWarnInterval {
+			lastWarn = now
+			printf("TestFlinger job %s for %s is in state %s", s.d.JobId, s.d.Name, state)
+		}
+		delay := testFlingerPollInterval
+		if remaining := deadline.Sub(now); remaining < delay {
+			delay = remaining
+		}
+		if err := sleepContext(ctx, delay); err != nil {
+			return fmt.Errorf("stopped waiting for TestFlinger job %s: %v", s.d.JobId, err)
 		}
 	}
+}
 
+// deviceIP returns the device address of an allocated or reserved job, or ""
+// if it is not known yet. The status endpoint does not include it.
+func (p *TestFlingerProvider) deviceIP(ctx context.Context, jobId string, result *TestFlingerResultResponse) (string, error) {
+	if result.DeviceInfo.DeviceIP != "" {
+		return result.DeviceInfo.DeviceIP, nil
+	}
+	var full TestFlingerResultResponse
+	_, err := p.do(ctx, 0, "GET", "/result/"+jobId, nil, &full)
+	if err != nil {
+		return "", err
+	}
+	return full.DeviceInfo.DeviceIP, nil
 }
 
 func (p *TestFlingerProvider) saveJobResultsOutput(s *TestFlingerJob) error {
 	var resRes TestFlingerResultResponse
-	err := p.do("GET", "/result/"+s.d.JobId, nil, &resRes)
+	_, err := p.do(context.Background(), testFlingerRetryBudget, "GET", "/result/"+s.d.JobId, nil, &resRes)
 	if err != nil {
 		return fmt.Errorf("error requesting result output for job: %v", err)
 	}
 
 	state := resRes.JobState
 	// no output to save if the state is neither completed nor cancelled
-	if state != CANCELLED && state != COMPLETE && state != COMPLETED {
+	if !testFlingerJobEnded(state) {
 		return nil
 	}
 
@@ -540,145 +734,314 @@ func (p *TestFlingerProvider) checkAuth() error {
 	return p.authErr
 }
 
-// addTestFlingerClientAuth injects the client credentials used to obtain an
-// access token from the oauth2 endpoint.
-func (p *TestFlingerProvider) addTestFlingerClientAuth(req *http.Request) {
-	if p.clientID == "" || p.secretKey == "" {
-		return
+// Timing of TestFlinger requests. Variables so tests can shorten them.
+var (
+	// testFlingerRequestTimeout bounds a single request, including reading
+	// the response, so a server that never answers cannot block a worker.
+	testFlingerRequestTimeout = 1 * time.Minute
+
+	// testFlingerRetryBudget bounds the retries of one-off requests.
+	testFlingerRetryBudget = 3 * time.Minute
+
+	// testFlingerCancelBudget bounds the retries of a job cancellation. A
+	// job that is not cancelled keeps its device reserved for hours.
+	testFlingerCancelBudget = 10 * time.Minute
+
+	// testFlingerRetryDelays are the waits between attempts after a
+	// transient failure; the last one repeats.
+	testFlingerRetryDelays = []time.Duration{
+		1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second, 30 * time.Second,
 	}
-	req.SetBasicAuth(p.clientID, p.secretKey)
+
+	testFlingerPollInterval       = 15 * time.Second
+	testFlingerWarnInterval       = 3 * time.Minute
+	testFlingerDefaultWaitTimeout = 15 * time.Minute
+
+	// testFlingerErrorRelog is how often an unchanged, ongoing failure is
+	// reported again.
+	testFlingerErrorRelog = 5 * time.Minute
+
+	// testFlingerTokenMargin is how long before its expiry a token is renewed.
+	testFlingerTokenMargin = 1 * time.Minute
+)
+
+// testFlingerStatusError is a response with a non-2xx status.
+type testFlingerStatusError struct {
+	Method string
+	Path   string
+	Status int
+	Body   string
 }
 
-func (p *TestFlingerProvider) addTestFlingerBearerAuth(req *http.Request, token string) {
-	if token == "" {
-		return
+func (e *testFlingerStatusError) Error() string {
+	body := strings.TrimSpace(e.Body)
+	if len(body) > 200 {
+		body = body[:200] + "..."
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if body == "" {
+		body = "<empty>"
+	}
+	return fmt.Sprintf("%s %s returned HTTP %d: %s", e.Method, e.Path, e.Status, body)
 }
 
-func (p *TestFlingerProvider) getAccessToken() (string, error) {
-	if p.authErr != nil {
-		return "", p.authErr
-	}
-
-	tokenURL := getTestflingerUrl("/oauth2/token")
-	req, err := http.NewRequest("POST", tokenURL, bytes.NewBuffer(nil))
-	if err != nil {
-		return "", &FatalError{fmt.Errorf("cannot create TestFlinger token request: %v", err)}
-	}
-	req.Header.Set("Content-Type", "application/json")
-	p.addTestFlingerClientAuth(req)
-
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("cannot perform TestFlinger token request: %v", err)
-	}
-	defer resp.Body.Close()
-
-	data, err := ioutil.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("cannot read TestFlinger token response: %v", err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body := strings.TrimSpace(string(data))
-		if body == "" {
-			body = "<empty>"
-		}
-		return "", fmt.Errorf("TestFlinger token request failed (status %d): %s", resp.StatusCode, body)
-	}
-
-	var tokenResp testFlingerTokenResponse
-	if err := json.Unmarshal(data, &tokenResp); err != nil {
-		return "", fmt.Errorf("cannot decode TestFlinger token response: %v", err)
-	}
-	if tokenResp.AccessToken == "" {
-		return "", fmt.Errorf("TestFlinger token response did not include access_token")
-	}
-	return tokenResp.AccessToken, nil
+// testFlingerTransientError is a failure worth retrying: a network error, a
+// timeout, an overloaded server, or a response that is not from the API.
+type testFlingerTransientError struct {
+	err error
 }
 
-func (p *TestFlingerProvider) do(method, subpath string, params interface{}, result interface{}) error {
-	if p.authErr != nil {
-		return p.authErr
+func (e *testFlingerTransientError) Error() string { return e.err.Error() }
+func (e *testFlingerTransientError) Unwrap() error { return e.err }
+
+func isTestFlingerTransient(err error) bool {
+	var terr *testFlingerTransientError
+	return errors.As(err, &terr)
+}
+
+var errTestFlingerNoResult = errors.New("TestFlinger has no result for the job yet")
+
+// testFlingerRetry paces the retries of one operation and reports its
+// failures without repeating the same message on every attempt.
+type testFlingerRetry struct {
+	what     string
+	attempt  int
+	lastMsg  string
+	lastLog  time.Time
+	failedAt time.Time
+}
+
+func newTestFlingerRetry(what string) *testFlingerRetry {
+	return &testFlingerRetry{what: what}
+}
+
+func (r *testFlingerRetry) ok() {
+	if !r.failedAt.IsZero() {
+		printf("Could %s again after %s of failures.", r.what, time.Since(r.failedAt).Round(time.Second))
 	}
+	r.attempt = 0
+	r.lastMsg = ""
+	r.failedAt = time.Time{}
+}
 
-	var data []byte
-	var err error
-
-	if params != nil {
-		data, err = json.Marshal(params)
-		if err != nil {
-			return fmt.Errorf("cannot marshal TestFlinger request parameters: %s", err)
-		}
+// failed records a transient failure, logging it when it is new, differs
+// from the previous one, or has persisted for testFlingerErrorRelog.
+func (r *testFlingerRetry) failed(err error) {
+	now := time.Now()
+	if r.failedAt.IsZero() {
+		r.failedAt = now
 	}
-
-	url := getTestflingerUrl(subpath)
-	token, err := p.getAccessToken()
-	if err != nil {
-		return err
+	msg := err.Error()
+	if msg != r.lastMsg || now.Sub(r.lastLog) >= testFlingerErrorRelog {
+		if r.lastMsg == "" {
+			printf("Cannot %s, retrying: %v", r.what, err)
+		} else {
+			printf("Still cannot %s after %s, retrying: %v", r.what, now.Sub(r.failedAt).Round(time.Second), err)
+		}
+		r.lastMsg = msg
+		r.lastLog = now
 	}
+	r.attempt++
+}
 
-	// Repeat on 500s. Note that Google's 500s may come in late, as a marshaled error
-	// under a different code. See the INTERNAL handling at the end below.
-	var resp *http.Response
-	var req *http.Request
-	var delays = rand.Perm(10)
-	for i := 0; i < 10; i++ {
-		req, err = http.NewRequest(method, url, bytes.NewBuffer(data))
-		if err != nil {
-			return &FatalError{fmt.Errorf("cannot create HTTP request: %v", err)}
-		}
-		req.Header.Set("Content-Type", "application/json")
-		p.addTestFlingerBearerAuth(req, token)
-		resp, err = p.client.Do(req)
-		if err == nil && 500 <= resp.StatusCode && resp.StatusCode < 600 {
-			time.Sleep(time.Duration(delays[i]) * 250 * time.Millisecond)
-			continue
-		}
-
-		if err != nil {
-			return fmt.Errorf("cannot perform TestFlinger request: %v", err)
-		}
-
-		data, err := ioutil.ReadAll(resp.Body)
-		if err != nil {
-			return fmt.Errorf("cannot read TestFlinger response: %v", err)
-		}
-
-		if result != nil {
-			// Unmarshal even on errors, so the call site has a chance to inspect the data on errors.
-			err = json.Unmarshal(data, result)
-			if err != nil && resp.StatusCode == 404 {
-				return errTestFlingerNotFound
-			}
-			// If unmarshalling fails, surface a more actionable error when the body isn't JSON
-			// (e.g. an HTML error/login/proxy page), which often indicates the endpoint
-			// wasn't reached as expected rather than a malformed API response.
-			if err != nil {
-
-				if !json.Valid(data) {
-					snippet := strings.TrimSpace(string(data))
-					if len(snippet) > 200 {
-						snippet = snippet[:200] + "..."
-					}
-					return fmt.Errorf("TestFlinger endpoint %q returned a non-JSON response (HTTP %d); "+
-						"check that the server is reachable and that TF_ENDPOINT is correct: %s",
-						url, resp.StatusCode, snippet)
-				}
-				return err
-			}
-		}
-
-		break
+// wait records err and sleeps before the next attempt, or returns an error
+// if the deadline would pass first or ctx is done.
+func (r *testFlingerRetry) wait(ctx context.Context, deadline time.Time, err error) error {
+	r.failed(err)
+	i := r.attempt - 1
+	if i >= len(testFlingerRetryDelays) {
+		i = len(testFlingerRetryDelays) - 1
 	}
-
-	if err != nil {
-		info := pretty.Sprintf("Request:\n-----\n%# v\n-----\nResponse:\n-----\n%s\n-----\n", params, data)
-		return fmt.Errorf("cannot decode TestFlinger response (status %d): %s\n%s", resp.StatusCode, err, info)
+	delay := testFlingerRetryDelays[i]
+	if time.Now().Add(delay).After(deadline) {
+		elapsed := time.Since(r.failedAt).Round(time.Second)
+		return &testFlingerTransientError{fmt.Errorf("gave up trying to %s after %d attempts in %s: %v", r.what, r.attempt, elapsed, err)}
 	}
-
+	if serr := sleepContext(ctx, delay); serr != nil {
+		return fmt.Errorf("stopped trying to %s: %v", r.what, serr)
+	}
 	return nil
 }
 
-var errTestFlingerNotFound = fmt.Errorf("not found")
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// accessToken returns a cached access token, requesting a new one when
+// there is none or it is about to expire. Without credentials there is no
+// token and requests are sent unauthenticated.
+func (p *TestFlingerProvider) accessToken(ctx context.Context) (string, error) {
+	if p.clientID == "" && p.secretKey == "" {
+		return "", nil
+	}
+	p.tokenMu.Lock()
+	defer p.tokenMu.Unlock()
+	if p.token != "" && time.Now().Before(p.tokenExpiry) {
+		return p.token, nil
+	}
+
+	req, err := http.NewRequest("POST", getTestflingerUrl("/oauth2/token"), nil)
+	if err != nil {
+		return "", &FatalError{fmt.Errorf("cannot create TestFlinger token request: %v", err)}
+	}
+	req = req.WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	req.SetBasicAuth(p.clientID, p.secretKey)
+
+	status, data, err := p.roundTrip(ctx, req)
+	if err != nil {
+		return "", fmt.Errorf("cannot obtain TestFlinger access token: %w", err)
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return "", &FatalError{fmt.Errorf("TestFlinger rejected the client credentials (HTTP %d): %s", status, strings.TrimSpace(string(data)))}
+	}
+	if status < 200 || status >= 300 {
+		return "", fmt.Errorf("cannot obtain TestFlinger access token: %w", classifyStatus(&testFlingerStatusError{"POST", req.URL.Path, status, string(data)}))
+	}
+	var tokenResp testFlingerTokenResponse
+	if err := json.Unmarshal(data, &tokenResp); err != nil || tokenResp.AccessToken == "" {
+		return "", &testFlingerTransientError{fmt.Errorf("TestFlinger token response has no access_token (HTTP %d): %.200s", status, data)}
+	}
+	lifetime := time.Duration(tokenResp.ExpiresIn) * time.Second
+	if lifetime <= 0 {
+		lifetime = 5 * time.Minute
+	}
+	p.token = tokenResp.AccessToken
+	p.tokenExpiry = time.Now().Add(lifetime - testFlingerTokenMargin)
+	return p.token, nil
+}
+
+func (p *TestFlingerProvider) dropToken(token string) {
+	p.tokenMu.Lock()
+	if p.token == token {
+		p.token = ""
+	}
+	p.tokenMu.Unlock()
+}
+
+// roundTrip sends req and reads the whole response. Network errors and
+// timeouts are transient unless ctx is done.
+func (p *TestFlingerProvider) roundTrip(ctx context.Context, req *http.Request) (int, []byte, error) {
+	resp, err := p.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, nil, ctx.Err()
+		}
+		return 0, nil, &testFlingerTransientError{err}
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, nil, ctx.Err()
+		}
+		return 0, nil, &testFlingerTransientError{fmt.Errorf("cannot read TestFlinger response: %v", err)}
+	}
+	return resp.StatusCode, data, nil
+}
+
+func classifyStatus(err *testFlingerStatusError) error {
+	switch {
+	case err.Status >= 500, err.Status == http.StatusTooManyRequests, err.Status == http.StatusRequestTimeout:
+		return &testFlingerTransientError{err}
+	}
+	return err
+}
+
+// do sends an API request and decodes a 2xx response into result, if given.
+// Transient failures are retried for up to budget; with a zero budget the
+// request is tried once. A rejected token is renewed and the request repeated
+// once, without counting as a failure. Non-2xx responses are returned as
+// *testFlingerStatusError, possibly wrapped as transient. The returned status
+// is that of the successful response.
+func (p *TestFlingerProvider) do(ctx context.Context, budget time.Duration, method, subpath string, params interface{}, result interface{}) (int, error) {
+	if p.authErr != nil {
+		return 0, p.authErr
+	}
+
+	var data []byte
+	if params != nil {
+		var err error
+		data, err = json.Marshal(params)
+		if err != nil {
+			return 0, fmt.Errorf("cannot marshal TestFlinger request parameters: %s", err)
+		}
+	}
+
+	path := strings.SplitN(subpath, "?", 2)[0]
+	retry := newTestFlingerRetry(fmt.Sprintf("%s %s", method, path))
+	deadline := time.Now().Add(budget)
+	renewed := false
+	for {
+		status, err := p.attempt(ctx, method, subpath, data, result)
+		var serr *testFlingerStatusError
+		if errors.As(err, &serr) && serr.Status == http.StatusUnauthorized && !renewed {
+			renewed = true
+			continue
+		}
+		if err == nil || !isTestFlingerTransient(err) || budget == 0 {
+			if err == nil {
+				retry.ok()
+			}
+			return status, err
+		}
+		if werr := retry.wait(ctx, deadline, err); werr != nil {
+			return 0, werr
+		}
+	}
+}
+
+func (p *TestFlingerProvider) attempt(ctx context.Context, method, subpath string, data []byte, result interface{}) (int, error) {
+	token, err := p.accessToken(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var body io.Reader
+	if data != nil {
+		body = bytes.NewReader(data)
+	}
+	req, err := http.NewRequest(method, getTestflingerUrl(subpath), body)
+	if err != nil {
+		return 0, &FatalError{fmt.Errorf("cannot create HTTP request: %v", err)}
+	}
+	req = req.WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	status, respData, err := p.roundTrip(ctx, req)
+	if err != nil {
+		return 0, err
+	}
+	if status < 200 || status >= 300 {
+		if status == http.StatusUnauthorized {
+			p.dropToken(token)
+		}
+		return status, classifyStatus(&testFlingerStatusError{method, req.URL.Path, status, string(respData)})
+	}
+	if result == nil || status == http.StatusNoContent || len(bytes.TrimSpace(respData)) == 0 {
+		return status, nil
+	}
+	if err := json.Unmarshal(respData, result); err != nil {
+		if !json.Valid(respData) {
+			// Typically an HTML error, login or proxy page: the API was not reached.
+			snippet := strings.TrimSpace(string(respData))
+			if len(snippet) > 200 {
+				snippet = snippet[:200] + "..."
+			}
+			return status, &testFlingerTransientError{fmt.Errorf("%s %s returned a non-JSON response (HTTP %d); check that TF_ENDPOINT is correct: %s", method, req.URL.Path, status, snippet)}
+		}
+		return status, fmt.Errorf("cannot decode TestFlinger response to %s %s: %v", method, req.URL.Path, err)
+	}
+	return status, nil
+}
