@@ -188,31 +188,62 @@ func (r *Reuse) Remove(server Server) error {
 	if !ok {
 		return nil
 	}
-	address := server.Address()
-	for i := range rbackend.Systems {
-		rsystem := rbackend.Systems[i]
-		if rsystem.Address == address {
-			copy(rbackend.Systems[i:], rbackend.Systems[i+1:])
-			rbackend.Systems = rbackend.Systems[:len(rbackend.Systems)-1]
-			return r.write()
-		}
+	if i := rbackend.index(server); i >= 0 {
+		copy(rbackend.Systems[i:], rbackend.Systems[i+1:])
+		rbackend.Systems = rbackend.Systems[:len(rbackend.Systems)-1]
+		return r.write()
 	}
 	return nil
 }
 
 func (r *Reuse) has(server Server) bool {
 	rbackend, ok := r.backends[server.System().Backend]
-	if !ok {
-		return false
-	}
-	address := server.Address()
-	for i := range rbackend.Systems {
-		rsystem := rbackend.Systems[i]
-		if rsystem.Address == address {
+	return ok && rbackend.index(server) >= 0
+}
+
+// Reusable reports whether the reuse file holds a server for system that can
+// be connected to, rather than one kept only so that it gets discarded.
+func (r *Reuse) Reusable(system *System) bool {
+	for _, rsystem := range r.ReuseSystems(system) {
+		if rsystem.Address != "" {
 			return true
 		}
 	}
 	return false
+}
+
+// reuseKey identifies a server in the reuse file: by its address or, for a
+// server that never got one (e.g. a Testflinger job that could not be
+// cancelled before a device was allocated to it), by its system name and
+// backend data. Data read back from the file and the backend's own value
+// are normalised through a generic value so that both give the same key.
+func reuseKey(name, address string, data interface{}) string {
+	if address != "" {
+		return address
+	}
+	b, _ := yaml.Marshal(data)
+	var v interface{}
+	yaml.Unmarshal(b, &v)
+	b, _ = yaml.Marshal(v)
+	return name + "\n" + string(b)
+}
+
+func serverKey(server Server) string {
+	return reuseKey(server.System().Name, server.Address(), server.ReuseData())
+}
+
+func (rsys *ReuseSystem) key() string {
+	return reuseKey(rsys.Name, rsys.Address, rsys.Data)
+}
+
+func (rbackend *ReuseBackend) index(server Server) int {
+	key := serverKey(server)
+	for i, rsystem := range rbackend.Systems {
+		if rsystem.key() == key {
+			return i
+		}
+	}
+	return -1
 }
 
 func (r *Reuse) ReuseSystems(system *System) []*ReuseSystem {

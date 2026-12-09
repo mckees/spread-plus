@@ -92,6 +92,10 @@ type Runner struct {
 	// stays in the reuse file so that "spread -discard" can retry.
 	discardFailed bool
 
+	// undiscarded holds servers that failed allocation left behind and
+	// could not discard; discarding them is retried when the run ends.
+	undiscarded []Server
+
 	// systemErrors records why a system stopped taking jobs, so the jobs
 	// it leaves pending are reported with a reason.
 	systemErrors map[*System]string
@@ -299,6 +303,7 @@ func (r *Runner) loop() (err error) {
 			r.stats.log()
 			r.completeReport()
 		}
+		r.discardUndiscarded()
 		if !r.options.Reuse || r.options.Discard {
 			for len(r.servers) > 0 {
 				printf("Discarding %s...", r.servers[0])
@@ -1054,7 +1059,7 @@ func (r *Runner) client(backend *Backend, system *System) *Client {
 		client := r.reuseServer(backend, system)
 		reused := client != nil
 		if !reused {
-			if r.options.Reuse && len(r.reuse.ReuseSystems(system)) > 0 {
+			if r.options.Reuse && r.reuse.Reusable(system) {
 				break
 			}
 			client = r.allocateServer(backend, system)
@@ -1192,7 +1197,7 @@ func (r *Runner) discardServer(server Server) {
 	} else if err := r.reuse.Remove(server); err != nil {
 		printf("Error removing %s from reuse file: %v", server, err)
 	}
-	r.unreserve(server.Address())
+	r.unreserve(serverKey(server))
 	r.mu.Lock()
 	for i, s := range r.servers {
 		if s == server {
@@ -1201,6 +1206,32 @@ func (r *Runner) discardServer(server Server) {
 		}
 	}
 	r.mu.Unlock()
+}
+
+// keepUndiscarded records a server that failed allocation left behind and
+// could not discard, so that discarding it is retried when the run ends
+// and, failing that, by "spread -discard".
+func (r *Runner) keepUndiscarded(server Server) {
+	// Reserved like an allocated server, so no worker picks it up from the
+	// reuse file before it is discarded.
+	r.reserve(serverKey(server))
+	if err := r.reuse.Add(server, r.options.Password); err != nil {
+		printf("Error adding %s to reuse file: %v", server, err)
+	}
+	r.mu.Lock()
+	r.undiscarded = append(r.undiscarded, server)
+	r.mu.Unlock()
+}
+
+func (r *Runner) discardUndiscarded() {
+	r.mu.Lock()
+	servers := r.undiscarded
+	r.undiscarded = nil
+	r.mu.Unlock()
+	for _, server := range servers {
+		printf("Discarding %s...", server)
+		r.discardServer(server)
+	}
 }
 
 func (r *Runner) allocateServer(backend *Backend, system *System) *Client {
@@ -1224,9 +1255,14 @@ Allocate:
 		if err == nil {
 			break
 		}
+		var undiscarded *UndiscardedError
+		if errors.As(err, &undiscarded) {
+			r.keepUndiscarded(undiscarded.Server)
+		}
 		if lerr == nil || lerr.Error() != err.Error() {
 			printf("Cannot allocate %s: %v", system, err)
-			if _, ok := err.(*FatalError); ok {
+			var fatal *FatalError
+			if errors.As(err, &fatal) {
 				r.systemFailed(system, fmt.Sprintf("cannot allocate %s: %v", system, err))
 				return nil
 			}
@@ -1403,7 +1439,7 @@ func (r *Runner) reuseServer(backend *Backend, system *System) *Client {
 	provider := r.providers[backend.Name]
 
 	for _, rsystem := range r.reuse.ReuseSystems(system) {
-		if !r.reserve(rsystem.Address) {
+		if !r.reserve(rsystem.key()) {
 			continue
 		}
 
@@ -1413,10 +1449,13 @@ func (r *Runner) reuseServer(backend *Backend, system *System) *Client {
 			continue
 		}
 
-		if r.options.Discard {
+		// A server without an address never became usable and is only
+		// kept to be discarded. Discard every entry rather than one per
+		// worker, as the reuse file is removed once all were discarded.
+		if r.options.Discard || rsystem.Address == "" {
 			printf("Discarding %s...", server)
 			r.discardServer(server)
-			return nil
+			continue
 		}
 
 		printf("Reusing %s...", server)

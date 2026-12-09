@@ -53,7 +53,9 @@ Spread                          Testflinger server
   `TestFlinger job <id> was still in state "waiting" after wait-timeout of 2h0m0s`.
 - On any wait failure, including spread being interrupted, Spread optionally saves the job's
   result output (see [Failure logging](#failure-logging)) and then cancels the job before
-  returning the error.
+  returning the error. If the cancel fails (`Cannot cancel TestFlinger job <id> ...`), the job
+  is recorded in the reuse file without an address, and cancelling it is retried when the
+  run ends.
 
 If `Allocate` fails within 5 minutes, Spread retries it every 5 seconds until those 5 minutes
 have passed. A wait that ends after more than 5 minutes is not retried, since `wait-timeout`
@@ -99,6 +101,10 @@ the file is kept, and Spread prints the command that retries the discard:
 ```
 spread -discard -reuse-pid=<pid>
 ```
+
+`-discard` cancels every job in the file. Jobs recorded without an address never got a
+usable device: any later run that reads the file, including `-reuse` runs, cancels them
+instead of connecting to them.
 
 ### Transient failures
 
