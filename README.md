@@ -1425,9 +1425,14 @@ backends:
 When both `image` and `provision-data` are set for the same system, spread fails with an
 error, since the intended provisioning input is ambiguous. Set only one of them.
 
-When the machines terminate running, they will be free. If anything
-happens that prevents the immediate removal, they will remain in the account
-and need to be removed by hand.
+Spread cancels the Testflinger job when it is done with the device, and also when the device
+never became usable (wait timeout, failed provisioning, spread interrupted). Transient API and
+network failures are retried until `wait-timeout` while waiting for a device. If a job cannot
+be cancelled, it stays in the reuse file and spread prints the `spread -discard -reuse-pid=<pid>`
+command that retries it. See [docs/testflinger](docs/testflinger/README.md) for details.
+
+Devices often need a few minutes after allocation before they answer SSH, so the backend
+`connect-timeout` defaults to 10 minutes for Testflinger (1 minute for other backends).
 
 The reserve-key can be used to specify which key has to be imported into the device from the
 keys provider, currently just launchpad and github are supported. When a key is imported into
@@ -1436,9 +1441,9 @@ be used to read the key if the rsa key is encrypted.
 
 If the TestFlinger deployment requires API authentication, spread reads
 `TESTFLINGER_CLIENT_ID` and `TESTFLINGER_SECRET_KEY` once when the backend is
-initialized and sends them on every TestFlinger request. These values may be
-exported directly in the environment, or loaded through the backend `key`
-setting when it points to a dotenv-style file.
+initialized and exchanges them for an access token, which is reused until it
+expires. These values may be exported directly in the environment, or loaded
+through the backend `key` setting when it points to a dotenv-style file.
 
 _$PROJECT/spread.yaml_
 ```
@@ -1646,4 +1651,4 @@ and performance of individual tasks.
 
 Spread generates a detailed JSON output for each execution, listing the prepare, execute, and restore tasks along with their results. The JSON also includes a results section summarizing the number of succeeded, failed, aborted, and total tasks. When the `-json <filename>` parameter is used, Spread creates this JSON report after the execution completes.
 
-The report records the start and end times for each task, but it does not include detailed information about failures.
+The report records the start and end times for each task, but it does not include detailed information about failures. Aborted tasks carry a `reason`, e.g. the error that prevented their system from being allocated, and `artifacts-failed` counts artifact fetches that failed. The same reasons are listed under `Aborted tasks` at the end of the log.
