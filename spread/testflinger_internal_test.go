@@ -209,12 +209,13 @@ func dropConnection(t *testing.T, w http.ResponseWriter) {
 }
 
 func fastTestFlingerTimings(t *testing.T) {
-	oldDelays, oldPoll, oldRequest := testFlingerRetryDelays, testFlingerPollInterval, testFlingerRequestTimeout
+	oldDelays, oldPoll, oldRequest, oldSettle := testFlingerRetryDelays, testFlingerPollInterval, testFlingerRequestTimeout, testFlingerSubmitSettle
 	testFlingerRetryDelays = []time.Duration{time.Millisecond}
 	testFlingerPollInterval = time.Millisecond
 	testFlingerRequestTimeout = 2 * time.Second
+	testFlingerSubmitSettle = 20 * time.Millisecond
 	t.Cleanup(func() {
-		testFlingerRetryDelays, testFlingerPollInterval, testFlingerRequestTimeout = oldDelays, oldPoll, oldRequest
+		testFlingerRetryDelays, testFlingerPollInterval, testFlingerRequestTimeout, testFlingerSubmitSettle = oldDelays, oldPoll, oldRequest, oldSettle
 	})
 }
 
@@ -411,8 +412,77 @@ func TestTestFlingerLostSubmitResponseWithoutJobResubmits(t *testing.T) {
 	if _, err := p.requestDevice(context.Background(), testFlingerSystem(time.Minute), time.Now().Add(time.Minute)); err != nil {
 		t.Fatalf("requestDevice failed: %v", err)
 	}
-	if f.jobCount() != 1 || f.count("GET /job/search") != 1 || f.count("POST /job") != 2 {
-		t.Fatalf("jobs=%d searches=%d submissions=%d, want 1, 1, 2", f.jobCount(), f.count("GET /job/search"), f.count("POST /job"))
+	// It looks for the job until the settle window ends, then submits again.
+	if f.jobCount() != 1 || f.count("GET /job/search") < 2 || f.count("POST /job") != 2 {
+		t.Fatalf("jobs=%d searches=%d submissions=%d, want 1, several, 2", f.jobCount(), f.count("GET /job/search"), f.count("POST /job"))
+	}
+}
+
+func TestTestFlingerLostSubmitJobCreatedLateIsFound(t *testing.T) {
+	fastTestFlingerTimings(t)
+	testFlingerSubmitSettle = time.Minute
+	f := newFakeTestFlinger(t)
+	const late = "00000000-0000-4000-8000-0000000000aa"
+	var tags []string
+	f.hook = func(w http.ResponseWriter, r *http.Request, key string, n int) bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		switch {
+		case key == "POST /job" && n == 1:
+			var req TestFlingerRequestData
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("cannot decode job request: %v", err)
+			}
+			tags = req.Tags
+			dropConnection(t, w)
+			return true
+		case key == "GET /job/search" && n == 3:
+			// The server creates the job of the lost request only now.
+			f.jobs[late] = &fakeTestFlingerJob{id: late, tags: tags, result: map[string]interface{}{"job_state": "waiting"}}
+			f.order = append(f.order, late)
+		}
+		return false
+	}
+	p := f.provider()
+	job, err := p.requestDevice(context.Background(), testFlingerSystem(time.Minute), time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatalf("requestDevice failed: %v", err)
+	}
+	if job.d.JobId != late || f.jobCount() != 1 || f.count("POST /job") != 1 {
+		t.Fatalf("got job %s with %d jobs after %d submissions, want the late job alone after 1", job.d.JobId, f.jobCount(), f.count("POST /job"))
+	}
+}
+
+// Without search, spread cannot see the job a lost request created. This
+// pins that known limitation: the job is left to the warning in the log.
+func TestTestFlingerForbiddenSearchLeavesLostJobUntracked(t *testing.T) {
+	fastTestFlingerTimings(t)
+	f := newFakeTestFlinger(t)
+	f.hook = func(w http.ResponseWriter, r *http.Request, key string, n int) bool {
+		switch {
+		case key == "POST /job" && n == 1:
+			// Create the job (the nested call is POST /job #2), then lose the response.
+			f.serve(httptest.NewRecorder(), r)
+			dropConnection(t, w)
+			return true
+		case key == "GET /job/search":
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return true
+		}
+		return false
+	}
+	p := f.provider()
+	job, err := p.requestDevice(context.Background(), testFlingerSystem(time.Minute), time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatalf("requestDevice failed: %v", err)
+	}
+	if err := job.Discard(context.Background()); err != nil {
+		t.Fatalf("Discard failed: %v", err)
+	}
+	lost := f.order[0]
+	if f.jobCount() != 2 || job.d.JobId == lost || f.state(job.d.JobId) != CANCELLED || f.state(lost) != "waiting" {
+		t.Fatalf("jobs=%d tracked=%s (%s) lost=%s (%s); want the tracked job cancelled and the lost one still waiting",
+			f.jobCount(), job.d.JobId, f.state(job.d.JobId), lost, f.state(lost))
 	}
 }
 

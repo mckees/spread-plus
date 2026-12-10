@@ -35,11 +35,16 @@ Spread                          Testflinger server
 - Submits the job via `POST /job` and records the returned `job_id`.
 - If the outcome of the submission is unknown (the connection failed or timed out, or the
   server answered 5xx), the request may still have created a job. Spread looks the
-  `spread-request` tag up with `GET /job/search` and uses that job if it exists. Otherwise,
-  or if searching is not permitted, it submits again with the same tag. The lost request
-  may still create its job later, so the job remembers the tag (also in the reuse file):
-  every progress message while waiting and every discard cancel the other active jobs
-  carrying it.
+  `spread-request` tag up with `GET /job/search` and uses that job if it exists. As the
+  server may still be processing the lost request, Spread keeps looking for 3 minutes after
+  it before submitting again with the same tag. The job then remembers the tag (also in the
+  reuse file): every progress message while waiting and every discard cancel the other
+  active jobs carrying it.
+- This narrows but does not close the window for a duplicate. Testflinger has no idempotent
+  submission, so a lost request that creates its job only after the last discard is not
+  cancelled. If searching is not permitted, Spread submits again without being able to find
+  or cancel such a job, and logs `WARNING: Cannot look up TestFlinger job tagged
+  spread-request=<id>, submitting again; cancel any other active job with that tag by hand`.
 
 **Waiting for the device** (`waitDeviceBoot`):
 - Polls `GET /result/{job_id}/status` every 15 seconds until the job state becomes `allocated`

@@ -467,6 +467,8 @@ func (p *TestFlingerProvider) requestDevice(ctx context.Context, system *System,
 	retry := newTestFlingerRetry(fmt.Sprintf("submit TestFlinger job for %s", system.Name))
 	submit := true
 	ambiguous := false
+	// lostAt is when the latest submission's outcome became unknown.
+	var lostAt time.Time
 	for {
 		jobId := ""
 		if submit {
@@ -478,7 +480,7 @@ func (p *TestFlingerProvider) requestDevice(ctx context.Context, system *System,
 			jobId = jobRes.JobId
 			if err != nil && isTestFlingerTransient(err) {
 				// The job may have been created anyway: find out before submitting again.
-				submit, ambiguous = false, true
+				submit, ambiguous, lostAt = false, true, time.Now()
 			}
 		} else {
 			var found []TestFlingerJobData
@@ -488,11 +490,16 @@ func (p *TestFlingerProvider) requestDevice(ctx context.Context, system *System,
 			case err == nil && len(found) > 0 && p.validJobId(found[0].JobId):
 				jobId = found[0].JobId
 				printf("TestFlinger job %s was created for system %s by a request whose response was lost.", jobId, system.Name)
+			case err == nil && time.Since(lostAt) < testFlingerSubmitSettle:
+				// The server may still be processing the lost request: look
+				// again rather than submit a job it would then duplicate.
+				err = &testFlingerTransientError{fmt.Errorf("no job tagged %s yet; the request whose response was lost may still create it", requestTag)}
 			case err == nil:
 				submit = true
 			case errors.As(err, &serr) && !isTestFlingerTransient(err):
-				// Searching is not permitted or not supported; resubmit as before.
-				printf("Cannot look up TestFlinger job tagged %s, submitting again: %v", requestTag, err)
+				// Searching is not permitted or not supported: resubmit as
+				// before, but a job the lost request created is not tracked.
+				printf("WARNING: Cannot look up TestFlinger job tagged %s, submitting again; cancel any other active job with that tag by hand: %v", requestTag, err)
 				submit, err = true, nil
 			}
 		}
@@ -814,6 +821,11 @@ var (
 
 	// testFlingerTokenMargin is how long before its expiry a token is renewed.
 	testFlingerTokenMargin = 1 * time.Minute
+
+	// testFlingerSubmitSettle is how long after a submission whose response
+	// was lost spread keeps looking for its job before submitting again: the
+	// server may still create the job after the client stopped waiting.
+	testFlingerSubmitSettle = 3 * time.Minute
 )
 
 // testFlingerStatusError is a response with a non-2xx status.
