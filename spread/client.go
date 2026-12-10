@@ -352,6 +352,7 @@ func (c *Client) NewConnection() (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot connect to %s: %v", c.server, err)
 	}
+	go keepAlive(sshc, c.addr)
 	return &Client{
 		server:      c.server,
 		sshc:        sshc,
