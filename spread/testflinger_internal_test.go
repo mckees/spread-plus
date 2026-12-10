@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -452,6 +453,10 @@ func TestTestFlingerWaitTimeoutCancelsJob(t *testing.T) {
 	if got := f.state(f.order[0]); got != CANCELLED {
 		t.Fatalf("job state = %q, want cancelled", got)
 	}
+	// The submission was answered, so there are no duplicates to look for.
+	if got := f.count("GET /job/search"); got != 0 {
+		t.Fatalf("%d job searches, want none", got)
+	}
 }
 
 func TestTestFlingerShutdownCancelsJob(t *testing.T) {
@@ -525,6 +530,103 @@ func TestTestFlingerFailedCancelIsKeptForDiscard(t *testing.T) {
 	}
 	if err := reuse.Remove(server); err != nil || len(reuse.ReuseSystems(system)) != 0 {
 		t.Fatalf("Remove = %v, %d left in reuse file", err, len(reuse.ReuseSystems(system)))
+	}
+}
+
+func TestTestFlingerLateDuplicateIsCancelled(t *testing.T) {
+	fastTestFlingerTimings(t)
+	f := newFakeTestFlinger(t)
+	const late = "00000000-0000-4000-8000-0000000000aa"
+	var tags []string
+	f.hook = func(w http.ResponseWriter, r *http.Request, key string, n int) bool {
+		if key != "POST /job" {
+			return false
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if n == 1 {
+			// The first request reaches the server, which creates its job
+			// only after spread has looked for it and submitted again.
+			var req TestFlingerRequestData
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("cannot decode job request: %v", err)
+			}
+			tags = req.Tags
+			dropConnection(t, w)
+			return true
+		}
+		if n == 2 {
+			f.jobs[late] = &fakeTestFlingerJob{id: late, tags: tags, result: map[string]interface{}{"job_state": "waiting"}}
+			f.order = append(f.order, late)
+		}
+		return false
+	}
+	p := f.provider()
+	_, err := p.Allocate(context.Background(), testFlingerSystem(50*time.Millisecond))
+	if err == nil || !strings.Contains(err.Error(), "after wait-timeout") {
+		t.Fatalf("Allocate error = %v, want a wait timeout", err)
+	}
+	if f.jobCount() != 2 {
+		t.Fatalf("%d jobs, want the tracked one and the late duplicate", f.jobCount())
+	}
+	for _, id := range f.order {
+		if got := f.state(id); got != CANCELLED {
+			t.Fatalf("job %s is %q, want cancelled", id, got)
+		}
+	}
+}
+
+func TestTestFlingerShortLivedTokenIsReused(t *testing.T) {
+	fastTestFlingerTimings(t)
+	f := newFakeTestFlinger(t)
+	f.hook = func(w http.ResponseWriter, r *http.Request, key string, n int) bool {
+		if key == "POST /oauth2/token" {
+			fmt.Fprintf(w, `{"access_token":"token-%d","token_type":"Bearer","expires_in":30}`, n)
+			return true
+		}
+		return false
+	}
+	p := f.provider()
+	for range 3 {
+		if _, err := p.searchJobs(context.Background(), 0, url.Values{"tags": {"spread"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := f.tokenCount(); got != 1 {
+		t.Fatalf("%d tokens for 3 requests within a 30s token lifetime, want 1", got)
+	}
+}
+
+func TestTestFlingerUnexpectedSuccessBodiesAreRetried(t *testing.T) {
+	fastTestFlingerTimings(t)
+	f := newFakeTestFlinger(t)
+	p := f.provider()
+	job, err := p.requestDevice(context.Background(), testFlingerSystem(time.Minute), time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatalf("requestDevice failed: %v", err)
+	}
+	f.hook = func(w http.ResponseWriter, r *http.Request, key string, n int) bool {
+		switch {
+		case key == "POST /job/ID/action" && n == 1:
+			// A login or proxy page answering 200 did not cancel anything.
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, "<html>Sign in</html>")
+			return true
+		case key == "GET /job/search" && n == 1:
+			// Searches answer a JSON list, or 204: an empty 200 is not "no jobs".
+			return true
+		}
+		return false
+	}
+	if err := job.Discard(context.Background()); err != nil {
+		t.Fatalf("Discard failed: %v", err)
+	}
+	if f.state(job.d.JobId) != CANCELLED || f.count("POST /job/ID/action") != 2 {
+		t.Fatalf("state %q after %d cancels, want cancelled after 2", f.state(job.d.JobId), f.count("POST /job/ID/action"))
+	}
+	_, err = p.searchJobs(context.Background(), 0, url.Values{"tags": {"spread"}})
+	if !isTestFlingerTransient(err) {
+		t.Fatalf("empty search response: %v, want a transient error", err)
 	}
 }
 
@@ -616,5 +718,10 @@ func TestTestFlingerCreatedAtFormats(t *testing.T) {
 		if c.Date.Truncate(time.Second) != time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC) {
 			t.Fatalf("parsed %s as %s", in, c.Date)
 		}
+	}
+	// A null timestamp, e.g. from a job search, leaves the time unset.
+	var d TestFlingerJobData
+	if err := json.Unmarshal([]byte(`{"job_id":"x","created_at":null}`), &d); err != nil || !d.CreatedAt.Date.IsZero() {
+		t.Fatalf("null created_at: err = %v, date = %s", err, d.CreatedAt.Date)
 	}
 }

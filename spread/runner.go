@@ -836,7 +836,7 @@ outer:
 				printf("WARNING: Was inside missing suite %s on last run, so cannot restore it.", insideSuite)
 			} else if !r.isStopping() && !r.run(client, last, restoring, insideSuite, insideSuite.Restore, insideSuite.Debug, &abend) {
 				r.add(&stats.SuiteRestoreError, last)
-				r.abort(job, fmt.Sprintf("restore of suite %s failed", insideSuite))
+				r.stopWorker(job, system, fmt.Sprintf("restore of suite %s failed", insideSuite))
 				badProject = true
 				continue
 			}
@@ -854,7 +854,7 @@ outer:
 			insideProject = true
 			if !r.options.Restore && !r.run(client, job, preparing, r.project, r.project.Prepare, r.project.Debug, &abend) {
 				r.add(&stats.ProjectPrepareError, job)
-				r.abort(job, "project prepare failed")
+				r.stopWorker(job, system, "project prepare failed")
 				badProject = true
 				continue
 			}
@@ -862,7 +862,7 @@ outer:
 			insideBackend = true
 			if !r.options.Restore && !r.run(client, job, preparing, backend, backend.Prepare, backend.Debug, &abend) {
 				r.add(&stats.BackendPrepareError, job)
-				r.abort(job, "backend prepare failed")
+				r.stopWorker(job, system, "backend prepare failed")
 				badProject = true
 				continue
 			}
@@ -929,6 +929,7 @@ outer:
 				}
 				if !r.isStopping() && !abend && !r.run(client, job, restoring, job, job.Restore(), debug, &abend) {
 					r.add(&stats.TaskRestoreError, job)
+					r.systemFailed(system, fmt.Sprintf("restore of %s failed", job))
 					badProject = true
 					repeat = -1
 				}
@@ -1393,6 +1394,13 @@ func (r *Runner) systemFailed(system *System, reason string) {
 		r.systemErrors[system] = reason
 	}
 	r.mu.Unlock()
+}
+
+// stopWorker aborts job for reason, which also explains the jobs the
+// stopping worker leaves pending on system.
+func (r *Runner) stopWorker(job *Job, system *System, reason string) {
+	r.abort(job, reason)
+	r.systemFailed(system, reason)
 }
 
 // pendingReason explains why a job was never run.

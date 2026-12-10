@@ -79,6 +79,10 @@ type TestFlingerJobData struct {
 	JobId     string    `json:"job_id"`
 	CreatedAt CreatedAt `json:"created_at"`
 	JobState  string    `json:"job_state"`
+	// Request is the spread-request tag of a submission whose response was
+	// lost. The lost request may create its job after spread looked for it
+	// and submitted again; other jobs with this tag are such duplicates.
+	Request string `json:"-" yaml:",omitempty"`
 }
 
 type CreatedAt struct {
@@ -88,6 +92,9 @@ type CreatedAt struct {
 // UnmarshalJSON accepts both the extended JSON form {"$date": ...} of older
 // servers and the plain timestamp current servers return from job searches.
 func (c *CreatedAt) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil
+	}
 	if len(data) > 0 && data[0] == '{' {
 		var v struct {
 			Date time.Time `json:"$date"`
@@ -230,21 +237,56 @@ func (s *TestFlingerJob) SerialOutput() (string, error) {
 	return "", nil
 }
 
-// Discard cancels the job. A job that already ended needs no cancelling.
-// Transient failures are retried for testFlingerCancelBudget, since a job
-// left running keeps its device reserved until halt-timeout.
+// Discard cancels the job and any duplicate of it (see Request). A job that
+// already ended needs no cancelling. Transient failures are retried for
+// testFlingerCancelBudget, since a job left running keeps its device
+// reserved until halt-timeout.
 func (s *TestFlingerJob) Discard(ctx context.Context) error {
+	if err := s.p.cancel(ctx, testFlingerCancelBudget, s.d.JobId); err != nil {
+		return err
+	}
+	return s.p.cancelDuplicates(ctx, s, testFlingerCancelBudget)
+}
+
+func (p *TestFlingerProvider) cancel(ctx context.Context, budget time.Duration, jobId string) error {
 	data := &TestFlingerActionData{
 		Action: "cancel",
 	}
-	_, err := s.p.do(ctx, testFlingerCancelBudget, "POST", "/job/"+s.d.JobId+"/action", data, nil)
+	_, err := p.do(ctx, budget, "POST", "/job/"+jobId+"/action", data, nil)
 	var serr *testFlingerStatusError
 	if errors.As(err, &serr) && serr.Status == http.StatusBadRequest && strings.Contains(serr.Body, "already completed or cancelled") {
-		debugf("TestFlinger job %s had already ended.", s.d.JobId)
+		debugf("TestFlinger job %s had already ended.", jobId)
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("cannot cancel TestFlinger job %s: %v", s.d.JobId, err)
+		return fmt.Errorf("cannot cancel TestFlinger job %s: %v", jobId, err)
+	}
+	return nil
+}
+
+// cancelDuplicates cancels the other active jobs tagged with s.d.Request.
+// If the server does not allow searching, there is nothing more to do.
+func (p *TestFlingerProvider) cancelDuplicates(ctx context.Context, s *TestFlingerJob, budget time.Duration) error {
+	if s.d.Request == "" {
+		return nil
+	}
+	jobs, err := p.searchJobs(ctx, budget, url.Values{"tags": {"spread", s.d.Request}, "match": {"all"}, "state": {"active"}})
+	var serr *testFlingerStatusError
+	if errors.As(err, &serr) && !isTestFlingerTransient(err) {
+		printf("WARNING: Cannot look up duplicates of TestFlinger job %s tagged %s: %v", s.d.JobId, s.d.Request, err)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot look up duplicates of TestFlinger job %s: %v", s.d.JobId, err)
+	}
+	for _, d := range jobs {
+		if d.JobId == s.d.JobId || testFlingerJobEnded(d.JobState) || !p.validJobId(d.JobId) {
+			continue
+		}
+		printf("Cancelling TestFlinger job %s, a duplicate of %s created by a request whose response was lost.", d.JobId, s.d.JobId)
+		if err := p.cancel(ctx, budget, d.JobId); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -424,6 +466,7 @@ func (p *TestFlingerProvider) requestDevice(ctx context.Context, system *System,
 
 	retry := newTestFlingerRetry(fmt.Sprintf("submit TestFlinger job for %s", system.Name))
 	submit := true
+	ambiguous := false
 	for {
 		jobId := ""
 		if submit {
@@ -435,7 +478,7 @@ func (p *TestFlingerProvider) requestDevice(ctx context.Context, system *System,
 			jobId = jobRes.JobId
 			if err != nil && isTestFlingerTransient(err) {
 				// The job may have been created anyway: find out before submitting again.
-				submit = false
+				submit, ambiguous = false, true
 			}
 		} else {
 			var found []TestFlingerJobData
@@ -455,14 +498,18 @@ func (p *TestFlingerProvider) requestDevice(ctx context.Context, system *System,
 		}
 		if jobId != "" {
 			printf("TestFlinger job %s created for system %s", jobId, system.Name)
-			return &TestFlingerJob{
+			job := &TestFlingerJob{
 				p: p,
 				d: TestFlingerJobData{
 					Name:  system.Name,
 					JobId: jobId,
 				},
 				system: system,
-			}, nil
+			}
+			if ambiguous {
+				job.d.Request = requestTag
+			}
+			return job, nil
 		}
 		if err != nil && !isTestFlingerTransient(err) {
 			return nil, testFlingerSubmitError(err)
@@ -602,6 +649,9 @@ func (p *TestFlingerProvider) waitDeviceBoot(ctx context.Context, s *TestFlinger
 		if now.Sub(lastWarn) >= testFlingerWarnInterval {
 			lastWarn = now
 			printf("TestFlinger job %s for %s is in state %s", s.d.JobId, s.d.Name, state)
+			// A duplicate may be queued ahead of this job for the same device.
+			// Discard retries what fails here.
+			p.cancelDuplicates(ctx, s, 0)
 		}
 		delay := testFlingerPollInterval
 		if remaining := deadline.Sub(now); remaining < delay {
@@ -917,7 +967,9 @@ func (p *TestFlingerProvider) accessToken(ctx context.Context) (string, error) {
 		lifetime = 5 * time.Minute
 	}
 	p.token = tokenResp.AccessToken
-	p.tokenExpiry = time.Now().Add(lifetime - testFlingerTokenMargin)
+	// Renew ahead of expiry, but never so early that a short-lived token
+	// is renewed on every request.
+	p.tokenExpiry = time.Now().Add(lifetime - min(testFlingerTokenMargin, lifetime/2))
 	return p.token, nil
 }
 
@@ -1030,19 +1082,37 @@ func (p *TestFlingerProvider) attempt(ctx context.Context, method, subpath strin
 		}
 		return status, classifyStatus(&testFlingerStatusError{method, req.URL.Path, status, string(respData)})
 	}
-	if result == nil || status == http.StatusNoContent || len(bytes.TrimSpace(respData)) == 0 {
+	trimmed := bytes.TrimSpace(respData)
+	if status == http.StatusNoContent {
 		return status, nil
 	}
-	if err := json.Unmarshal(respData, result); err != nil {
-		if !json.Valid(respData) {
-			// Typically an HTML error, login or proxy page: the API was not reached.
-			snippet := strings.TrimSpace(string(respData))
-			if len(snippet) > 200 {
-				snippet = snippet[:200] + "..."
-			}
-			return status, &testFlingerTransientError{fmt.Errorf("%s %s returned a non-JSON response (HTTP %d); check that TF_ENDPOINT is correct: %s", method, req.URL.Path, status, snippet)}
+	if result == nil {
+		// Actions answer "OK". Anything else that is not JSON (e.g. a proxy
+		// or login page answering 200) means the API was not reached.
+		if len(trimmed) == 0 || string(trimmed) == "OK" || json.Valid(trimmed) {
+			return status, nil
+		}
+		return status, testFlingerNonJSON(method, req.URL.Path, status, trimmed)
+	}
+	if len(trimmed) == 0 {
+		// The API answers 204 when it has nothing; an empty 200 did not come from it.
+		return status, &testFlingerTransientError{fmt.Errorf("%s %s returned an empty response (HTTP %d)", method, req.URL.Path, status)}
+	}
+	if err := json.Unmarshal(trimmed, result); err != nil {
+		if !json.Valid(trimmed) {
+			return status, testFlingerNonJSON(method, req.URL.Path, status, trimmed)
 		}
 		return status, fmt.Errorf("cannot decode TestFlinger response to %s %s: %v", method, req.URL.Path, err)
 	}
 	return status, nil
+}
+
+// testFlingerNonJSON reports a response that is typically an HTML error,
+// login or proxy page: the API was not reached.
+func testFlingerNonJSON(method, path string, status int, data []byte) error {
+	snippet := string(data)
+	if len(snippet) > 200 {
+		snippet = snippet[:200] + "..."
+	}
+	return &testFlingerTransientError{fmt.Errorf("%s %s returned a non-JSON response (HTTP %d); check that TF_ENDPOINT is correct: %s", method, path, status, snippet)}
 }

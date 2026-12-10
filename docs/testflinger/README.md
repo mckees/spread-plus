@@ -35,9 +35,11 @@ Spread                          Testflinger server
 - Submits the job via `POST /job` and records the returned `job_id`.
 - If the outcome of the submission is unknown (the connection failed or timed out, or the
   server answered 5xx), the request may still have created a job. Spread looks the
-  `spread-request` tag up with `GET /job/search` and uses that job if it exists, so a lost
-  response never leaves a second job holding a device. If searching is not permitted, it
-  submits again.
+  `spread-request` tag up with `GET /job/search` and uses that job if it exists. Otherwise,
+  or if searching is not permitted, it submits again with the same tag. The lost request
+  may still create its job later, so the job remembers the tag (also in the reuse file):
+  every progress message while waiting and every discard cancel the other active jobs
+  carrying it.
 
 **Waiting for the device** (`waitDeviceBoot`):
 - Polls `GET /result/{job_id}/status` every 15 seconds until the job state becomes `allocated`
@@ -109,11 +111,13 @@ instead of connecting to them.
 ### Transient failures
 
 Every request has a 1 minute timeout. Network errors, timeouts, non-JSON answers (e.g. a proxy
-error page), `408`, `429` and `5xx` are transient: while waiting for a device they are logged
-and retried until `wait-timeout`, so an outage of the Testflinger server or of the network
-path to it does not end a wait that has time left. Other requests retry them for up to 3
-minutes. Other `4xx` answers are not retried. The same failure is only logged again every 5
-minutes, and a recovery is logged with the duration of the outage.
+error or login page, also when it answers `200`), an empty `200` where JSON is expected,
+`408`, `429` and `5xx` are transient: while waiting for a device they are logged and retried
+until `wait-timeout`, so an outage of the Testflinger server or of the network path to it does
+not end a wait that has time left. Other requests retry them for up to 3 minutes. Other `4xx`
+answers are not retried. The same failure is only logged again every 5 minutes, and a recovery
+is logged with the duration of the outage. Access tokens are renewed a minute before they
+expire, or halfway through their lifetime if that is shorter than two minutes.
 
 ### Provisioning
 
