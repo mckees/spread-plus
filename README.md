@@ -29,6 +29,7 @@ The primary goal of Spread Plus is to make the testing and validation workflow m
 [Skipping](#skipping)  
 [Rebooting](#rebooting)  
 [Timeouts](#timeouts)  
+[Signal handling](#signal-handling)  
 [Fast iterations with reuse](#reuse)  
 [Debugging](#debugging)  
 [Repeating tasks](#repeating)  
@@ -521,6 +522,19 @@ by defining the `warn-timeout` and `kill-timeout` fields with a value such as
 `30s`, `1m30s`, `10m`, or `1.5h`. A value of `-1` means disable the timeout
 altogether.
 
+<a name="signal-handling"/>
+
+## Signal handling
+
+Sending `SIGINT` (for example, by pressing Ctrl+C) or `SIGTERM` starts runner
+cleanup. Spread waits up to five seconds for cleanup to finish. A second
+`SIGINT` or `SIGTERM` during cleanup forces Spread to exit immediately.
+
+If cleanup times out, Spread exits with the conventional status for the signal
+that started cleanup: 130 for `SIGINT` or 143 for `SIGTERM`. `SIGQUIT` is not
+handled by Spread and follows the operating system's default behavior.
+`SIGKILL` cannot be caught or handled.
+
 
 <a name="reuse"/>
 
@@ -562,6 +576,32 @@ exact point you get a failure, with the exact same environment as the script
 had.  Exit the shell and the process continues, until the next failure, no
 matter which backend or system it was in.
 
+### Debug socket
+
+For a headless debug pause, use `-debug-socket` on its own. After a task fails,
+Spread creates a socket named `.spread-<jobid>-<machine>.socket` without
+opening an interactive shell and prints its path and the commands to use it.
+Run `spread exec SOCKET -- COMMAND` from the project directory to execute a
+command in the failing task's directory, then run `spread continue SOCKET` to
+close that socket and continue the run. Each run and worker gets its own socket, so
+multiple debug sessions can be active at the same time:
+
+```shell
+spread -debug-socket BACKEND:SYSTEM:TEST_PATH
+
+# In a different terminal, since `spread -debug-socket` runs until all tests have finished
+spread exec .spread-<jobid>-<machine>.socket -- 'journalctl -u snapd --no-pager -n 100'
+spread continue .spread-<jobid>-<machine>.socket
+```
+
+The command runs in the failing task's directory and environment, and its
+output and exit status are returned directly. This does not share the paused
+shell's process state or terminal. The socket is accessible only to the local
+user; SSH credentials remain in Spread's memory and are not written to the
+socket or printed. If Spread is killed, its socket file may remain, but the
+unique job ID prevents it from blocking later runs. `-debug-socket` cannot be
+combined with `-debug` or `-shell`.
+
 Similarly, `-shell`, `-shell-before`, and `-shell-after` allow running an
 interactive shell instead of, before, and after the original task script,
 respectively, for every job that was selected to run. You'll most probably want
@@ -593,7 +633,6 @@ debug: |
 In a similar way to prepare and restore scripts, these can also be defined
 as a `debug-each` script at the project, backend, and suite levels, so they
 are aggregated and repeated for every task under them.
-
 
 <a name="ordering">
 
@@ -1198,7 +1237,12 @@ When access to the VM must go through a proxy, the proxy configuration should be
 
 To configure the IP-port mapping, use the cidr-port-rel key. This requires a list of entries in the format "CIDR:initial-port". Based on this list, the system will assign a port by matching the allocated IP with the corresponding CIDR and applying the specified initial port.
 
-In order to allow reusing a backend definitions, the proxy configuration is not used by spread when it can ssh directly to the destination IP address. 
+The proxy configuration is not used when Spread can reach SSH directly at the
+destination IP address. After the OpenStack serial console reports the machine
+ready, Spread retries direct SSH reachability for up to 15 seconds. This avoids
+selecting the proxy while the guest network or SSH daemon is still becoming
+ready. If direct SSH remains unavailable, Spread calculates and uses the proxy
+address from `proxy` and `cidr-port-rel`.
 
 <a name="linode"/>
 
@@ -1381,9 +1425,14 @@ backends:
 When both `image` and `provision-data` are set for the same system, spread fails with an
 error, since the intended provisioning input is ambiguous. Set only one of them.
 
-When the machines terminate running, they will be free. If anything
-happens that prevents the immediate removal, they will remain in the account
-and need to be removed by hand.
+Spread cancels the Testflinger job when it is done with the device, and also when the device
+never became usable (wait timeout, failed provisioning, spread interrupted). Transient API and
+network failures are retried until `wait-timeout` while waiting for a device. If a job cannot
+be cancelled, it stays in the reuse file and spread prints the `spread -discard -reuse-pid=<pid>`
+command that retries it. See [docs/testflinger](docs/testflinger/README.md) for details.
+
+Devices often need a few minutes after allocation before they answer SSH, so the backend
+`connect-timeout` defaults to 10 minutes for Testflinger (1 minute for other backends).
 
 The reserve-key can be used to specify which key has to be imported into the device from the
 keys provider, currently just launchpad and github are supported. When a key is imported into
@@ -1392,9 +1441,9 @@ be used to read the key if the rsa key is encrypted.
 
 If the TestFlinger deployment requires API authentication, spread reads
 `TESTFLINGER_CLIENT_ID` and `TESTFLINGER_SECRET_KEY` once when the backend is
-initialized and sends them on every TestFlinger request. These values may be
-exported directly in the environment, or loaded through the backend `key`
-setting when it points to a dotenv-style file.
+initialized and exchanges them for an access token, which is reused until it
+expires. These values may be exported directly in the environment, or loaded
+through the backend `key` setting when it points to a dotenv-style file.
 
 _$PROJECT/spread.yaml_
 ```
@@ -1602,4 +1651,4 @@ and performance of individual tasks.
 
 Spread generates a detailed JSON output for each execution, listing the prepare, execute, and restore tasks along with their results. The JSON also includes a results section summarizing the number of succeeded, failed, aborted, and total tasks. When the `-json <filename>` parameter is used, Spread creates this JSON report after the execution completes.
 
-The report records the start and end times for each task, but it does not include detailed information about failures.
+The report records the start and end times for each task, but it does not include detailed information about failures. Aborted tasks carry a `reason`, e.g. the error that prevented their system from being allocated, and `artifacts-failed` counts artifact fetches that failed. The same reasons are listed under `Aborted tasks` at the end of the log.

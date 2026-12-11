@@ -12,10 +12,11 @@ then cancels the job when finished.
 ```
 Spread                          Testflinger server
   |                                     |
+  |-- POST /oauth2/token -------------->|  once, renewed before it expires
   |-- POST /job ----------------------->|  submit job, get job_id
   |                                     |
-  |-- GET /result/{job_id} (poll) ----->|  wait for state "allocated" or "reserve"
-  |   <-- device_ip --------------------|
+  |-- GET /result/{job_id}/status ----->|  poll until "allocated" or "reserve"
+  |-- GET /result/{job_id} ------------>|  read device_ip
   |                                     |
   |  [SSH connect + send project files] |
   |  [run test suite over SSH]          |
@@ -28,33 +29,53 @@ Spread                          Testflinger server
 `Allocate` drives two sequential steps: **requesting** the device and **waiting** for it to boot.
 
 **Requesting the device** (`requestDevice`):
-- Builds the job payload with the target `queue`, optional `provision_data`, and the tags
-  `spread` and `halt-timeout=<duration>`.
-- Sets either `allocate_data.allocate=true` (default) or `reserve_data` (when `reserve-key`
-  is configured).
+- Builds the job payload with the target `queue`, optional `provision_data`, `reserve_data`
+  (with the `reserve-key` when configured), `global_timeout` from `halt-timeout`, and the
+  tags `spread`, `halt-timeout=<duration>` and `spread-request=<random id>`.
 - Submits the job via `POST /job` and records the returned `job_id`.
+- If the outcome of the submission is unknown (the connection failed or timed out, or the
+  server answered 5xx), the request may still have created a job. Spread looks the
+  `spread-request` tag up with `GET /job/search` and uses that job if it exists. As the
+  server may still be processing the lost request, Spread keeps looking for 3 minutes after
+  it before submitting again with the same tag. The job then remembers the tag (also in the
+  reuse file): every progress message while waiting and every discard cancel the other
+  active jobs carrying it.
+- This narrows but does not close the window for a duplicate. Testflinger has no idempotent
+  submission, so a lost request that creates its job only after the last discard is not
+  cancelled. If searching is not permitted, Spread submits again without being able to find
+  or cancel such a job, and logs `WARNING: Cannot look up TestFlinger job tagged
+  spread-request=<id>, submitting again; cancel any other active job with that tag by hand`.
 
 **Waiting for the device** (`waitDeviceBoot`):
-- Polls `GET /result/{job_id}` every 15 seconds until the job state becomes `allocated` or
-  `reserve`, or until `wait-timeout` is reached (default 15 minutes when not configured).
-- Every 3 minutes a progress message is printed so long-running waits remain visible.
-- In allocate mode the device IP is read from `device_info.device_ip` in the result.
-- In reserve mode the IP may not appear in `device_info`, so Spread additionally scrapes
-  `/result/{job_id}` and `/result/{job_id}/output` for a line matching
-  `ssh … '<user>@<ip>'` and extracts the address via regex.
+- Polls `GET /result/{job_id}/status` every 15 seconds until the job state becomes `allocated`
+  or `reserve`, or until `wait-timeout` is reached (default 15 minutes when not configured).
+  Servers without that endpoint are polled on `GET /result/{job_id}` instead.
+- Every 3 minutes a progress message with the job ID and state is printed.
+- The device IP is read from `device_info.device_ip` in `GET /result/{job_id}`.
 - If the job reaches state `cancelled`, `complete`, or `completed` before an address is
-  available, the wait fails immediately.
-- On any wait failure, Spread optionally saves the job's result output (see
-  [Failure logging](#failure-logging)) and then discards the job before returning the error.
+  available, the wait fails immediately with the job ID, the state and the first phase that
+  exited non-zero, e.g. `TestFlinger job <id> ended in state "complete" before its device could
+  be used: provision phase exited with status 1`.
+- When `wait-timeout` is reached the error names the job and its last state:
+  `TestFlinger job <id> was still in state "waiting" after wait-timeout of 2h0m0s`.
+- On any wait failure, including spread being interrupted, Spread optionally saves the job's
+  result output (see [Failure logging](#failure-logging)) and then cancels the job before
+  returning the error. If the cancel fails (`Cannot cancel TestFlinger job <id> ...`), the job
+  is recorded in the reuse file without an address, and cancelling it is retried when the
+  run ends.
 
-Once an address is obtained, Spread retries the full `Allocate` call for up to 5 minutes
-(retrying every 5 seconds) if transient errors occur. After three consecutive complete
-allocation cycles that all fail, the system is abandoned for this run.
+If `Allocate` fails within 5 minutes, Spread retries it every 5 seconds until those 5 minutes
+have passed. A wait that ends after more than 5 minutes is not retried, since `wait-timeout`
+already bounds it. A `FatalError` (rejected credentials, a queue the client may not use)
+stops allocation at once. After three consecutive complete allocation cycles that all fail,
+the system is abandoned for this run, and its tasks are reported as aborted with the error.
 
 After a successful allocation Spread:
 1. Reserves the device IP to prevent another worker from reusing the same address.
 2. Records the job in the reuse file (used by `-reuse` runs).
-3. Opens an SSH connection and uploads the project files to the remote path.
+3. Opens an SSH connection and uploads the project files to the remote path. The device has
+   `connect-timeout` (default 10 minutes for Testflinger) to start answering SSH, as devices
+   provisioned by e.g. `oem_autoinstall` reboot after Testflinger reports them allocated.
 
 ### Execution phase
 
@@ -76,8 +97,32 @@ the Testflinger server. Spread calls discard in the following situations:
 | Wait failure | If `waitDeviceBoot` times out or the job reaches a terminal state |
 | `-discard` flag | When Spread is invoked with `-reuse-pid=<pid> -discard` to clean up a previous run |
 
+A job that already ended (`400 The job is already completed or cancelled`) needs no cancelling
+and counts as discarded. Other cancel failures are retried for up to 10 minutes, even when
+spread is shutting down.
+
 After cancelling the job, Spread removes the entry from the reuse file and releases the
-reserved IP address.
+reserved IP address. If the job could not be cancelled, the entry stays in the reuse file,
+the file is kept, and Spread prints the command that retries the discard:
+
+```
+spread -discard -reuse-pid=<pid>
+```
+
+`-discard` cancels every job in the file. Jobs recorded without an address never got a
+usable device: any later run that reads the file, including `-reuse` runs, cancels them
+instead of connecting to them.
+
+### Transient failures
+
+Every request has a 1 minute timeout. Network errors, timeouts, non-JSON answers (e.g. a proxy
+error or login page, also when it answers `200`), an empty `200` where JSON is expected,
+`408`, `429` and `5xx` are transient: while waiting for a device they are logged and retried
+until `wait-timeout`, so an outage of the Testflinger server or of the network path to it does
+not end a wait that has time left. Other requests retry them for up to 3 minutes. Other `4xx`
+answers are not retried. The same failure is only logged again every 5 minutes, and a recovery
+is logged with the duration of the outage. Access tokens are renewed a minute before they
+expire, or halfway through their lifetime if that is shorter than two minutes.
 
 ### Provisioning
 
@@ -122,9 +167,14 @@ backends:
         wait-timeout: 30m
 
         # Jobs running longer than this are cancelled by garbage collection.
-        # Also sent as the "halt-timeout=<duration>" tag on every job so that
-        # external GC tools can enforce the same limit.
+        # Also sent as the job's global_timeout and reservation timeout, and as
+        # the "halt-timeout=<duration>" tag so that external GC tools can
+        # enforce the same limit. Spread warns when it is not set.
         halt-timeout: 2h
+
+        # How long to keep trying to connect over SSH once a device is
+        # allocated. Defaults to 10m for Testflinger (1m for other backends).
+        connect-timeout: 15m
 
         systems:
             - <system-name>:
@@ -181,7 +231,9 @@ Alternatively, point the backend `key` setting at a dotenv file that contains th
 The legacy names `TF_CLIENT_ID` and `TF_SECRET_KEY` are also accepted as a fallback.
 
 When both variables are present, Spread exchanges them for a bearer token via
-`POST /v1/oauth2/token` and attaches it to every subsequent request.
+`POST /v1/oauth2/token` and attaches it to every subsequent request. The token is reused until
+shortly before its `expires_in`, and renewed once if the server rejects it with `401`. If the
+server rejects the credentials themselves, allocation stops with an error instead of retrying.
 
 ---
 
